@@ -1,0 +1,42 @@
+{
+  "credits": 20880,
+  "owned_planes": [
+    "sparrow"
+  ],
+  "equipped_plane_id": "sparrow",
+  "upgrades": {
+    "armor": 0,
+    "cannon": 0,
+    "bombs": 0,
+    "missiles": 0
+  },
+  "cleared_levels": [
+    1,
+    5,
+    6,
+    7,
+    9
+  ],
+  "level": 44,
+  "score": 820,
+  "difficulty": 1,
+  "graphics_mode": "HDR",
+  "screen_shake_enabled": true,
+  "weather_enabled": true,
+  "show_fps": false,
+  "sfx_enabled": true,
+  "keybinds": {
+    "thrust": 119,
+    "dive": 115,
+    "pitch_up": 97,
+    "pitch_down": 100,
+    "fire": 32,
+    "bomb": 1073742048,
+    "missile": 99,
+    "boost": 113,
+    "flares": 120,
+    "repair": 118,
+    "support": 102,
+    "pause": 112
+  }
+}
