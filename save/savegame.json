@@ -1,26 +1,29 @@
 {
-  "credits": 30485,
+  "credits": 47878,
   "owned_planes": [
     "mustang",
     "phantom",
     "sparrow"
   ],
-  "equipped_plane_id": "phantom",
+  "equipped_plane_id": "mustang",
   "upgrades": {
-    "armor": 0,
-    "cannon": 0,
-    "bombs": 0,
-    "missiles": 0
+    "armor": 5,
+    "cannon": 5,
+    "bombs": 5,
+    "missiles": 5
   },
   "cleared_levels": [
     1,
+    2,
+    3,
+    4,
     5,
     6,
     7,
     9
   ],
-  "level": 1,
-  "score": 620,
+  "level": 10,
+  "score": 3450,
   "difficulty": 3,
   "graphics_mode": "NORMAL",
   "resolution_idx": 6,
