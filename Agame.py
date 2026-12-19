@@ -1,22 +1,23 @@
 """
-SILHOUETTE WAR: AIR & AA  —  2.5D Tactical Edition
-A rich Pygame arcade combat game with 2.5D extruded buildings, animated
-supply trains, cityscapes, color-coded units, projected aircraft shadows,
-level navigation map, Hangar/Shop, bombs, and homing missiles.
+SILHOUETTE WAR: AIR & AA  —  2.5D Tactical Edition (Sharp & Optimized)
+A high-FPS, razor-sharp Pygame arcade combat game with 2.5D extruded buildings,
+animated supply trains, warships, cityscapes, color-coded units, projected
+aircraft shadows, level navigation map, Hangar/Shop, bombs, homing missiles,
+and selectable display resolutions.
 
 Controls
 --------
 Menu:           ENTER start, L level map, H hangar/shop, S settings, ESC quit
 Mission select: 1 pilot campaign, 2 anti-air defense, 3 dogfight & strike, H shop, ESC back
 Level map:      1-5 or LEFT/RIGHT select sector (or click), ENTER launch, H shop, ESC back
-Hangar / Shop:  1-4 select plane (or click), ENTER buy/equip plane
+Hangar / Shop:  1-6 select plane (or click), ENTER buy/equip plane
                 Q armor+, E cannon+, R bombs+, T missiles+ (or click), ESC back
 Pilot / Strike: W/UP thrust, A/D or LEFT/RIGHT pitch, S/DOWN dive
                 SPACE cannon (hold), B drop bomb, M fire homing missile, ESC menu
 Anti-air:       Mouse aim, Left-click fire (hold), F call friendly air support, ESC menu
 Level complete: ENTER next level, L level map, H hangar/shop, ESC menu
 Game over:      ENTER retry, L level map, H hangar/shop, ESC menu
-Settings:       F fullscreen, +/- difficulty, ESC back
+Settings:       [ / ] or LEFT / RIGHT resolution, G graphics, F fullscreen, +/- difficulty, ESC back
 """
 
 from __future__ import annotations
@@ -31,6 +32,12 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import pygame
+try:
+    from pygame import gfxdraw as _gfx
+    HAS_GFXDRAW = True
+except Exception:
+    _gfx = None
+    HAS_GFXDRAW = False
 
 WIDTH, HEIGHT = 1280, 720
 FPS = 60
@@ -39,33 +46,165 @@ SAVE_FILE = os.path.join(SAVE_DIR, "savegame.json")
 GROUND_BASE = HEIGHT - 150
 GRAVITY = 0.12
 
-# Shared tactical palette
-INK = (20, 24, 30)
-STEEL = (74, 84, 98)
-STEEL_LIGHT = (146, 160, 178)
-WHITE = (250, 250, 250)
-OFF_WHITE = (218, 226, 234)
-RED = (224, 64, 58)
-RED_DARK = (148, 36, 36)
-ORANGE = (255, 150, 44)
-YELLOW = (255, 224, 112)
-GREEN = (74, 206, 124)
-GREEN_DARK = (38, 122, 72)
-CYAN = (84, 206, 240)
-OLIVE = (82, 98, 66)
-OLIVE_LIGHT = (118, 138, 94)
-BRICK = (148, 92, 78)
-BRICK_DARK = (98, 58, 50)
-CONCRETE = (128, 130, 134)
-CONCRETE_DARK = (86, 88, 94)
-GLASS_BLUE = (68, 98, 128)
-GLASS_DARK = (44, 66, 88)
-MUTED = (102, 116, 132)
-PANEL_BG = (14, 18, 24, 218)
+# Selectable output resolutions (16:9 / widescreen presets)
+RESOLUTIONS: List[Tuple[int, int]] = [
+    (854, 480),    # 480p Fast
+    (960, 540),    # 540p
+    (1280, 720),   # 720p HD (Native 1:1 Sharp)
+    (1366, 768),   # 768p Laptop
+    (1600, 900),   # 900p HD+
+    (1920, 1080),  # 1080p Full HD
+    (2560, 1440),  # 1440p QHD
+]
+DEFAULT_RESOLUTION_IDX = 2  # 1280x720
+
+# Anti-aliasing / Supersampling levels (removes jagged edging on sprites & world)
+AA_LEVELS: List[int] = [1, 2, 4, 8]
+AA_LABELS: Dict[int, str] = {1: "OFF", 2: "2X", 4: "4X", 8: "8X"}
+DEFAULT_AA_IDX = 2  # 4X by default
+
+# Shared tactical palette (tuned for high contrast & crisp separation)
+INK = (16, 20, 26)
+OUTLINE = (12, 16, 22)
+STEEL = (72, 84, 100)
+STEEL_LIGHT = (162, 178, 198)
+WHITE = (252, 253, 255)
+OFF_WHITE = (224, 232, 240)
+RED = (232, 62, 56)
+RED_DARK = (146, 32, 34)
+ORANGE = (255, 148, 38)
+YELLOW = (255, 224, 96)
+GREEN = (68, 214, 126)
+GREEN_DARK = (32, 118, 68)
+CYAN = (76, 216, 248)
+OLIVE = (78, 96, 62)
+OLIVE_LIGHT = (116, 138, 92)
+BRICK = (152, 92, 76)
+BRICK_DARK = (96, 54, 46)
+CONCRETE = (132, 136, 142)
+CONCRETE_DARK = (82, 86, 92)
+GLASS_BLUE = (72, 108, 142)
+GLASS_DARK = (42, 64, 88)
+MUTED = (104, 120, 138)
+PANEL_BG = (12, 16, 22, 226)
+PANEL_BORDER = (88, 114, 142)
 
 
 # ---------------------------------------------------------------------------
-# Game Definitions: Playable Aircraft & 5 Biomes / Campaign Sectors
+# Rotation Cache Helper (crisp edges, zero per-frame rotozoom stutter)
+# ---------------------------------------------------------------------------
+
+_ROT_CACHE: Dict[Tuple[int, int, bool], pygame.Surface] = {}
+_ROT_CACHE_MAX = 2400
+
+
+def get_rotated_sprite(
+    sprite: pygame.Surface,
+    angle_rad: float,
+    flip_y: bool = False,
+    step_deg: int = 2,
+) -> pygame.Surface:
+    """Return a cached rotated sprite quantized to `step_deg` increments."""
+    deg = -math.degrees(angle_rad)
+    qdeg = int(round(deg / step_deg) * step_deg) % 360
+    key = (id(sprite), qdeg, flip_y)
+    cached = _ROT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_ROT_CACHE) > _ROT_CACHE_MAX:
+        _ROT_CACHE.clear()
+    src = pygame.transform.flip(sprite, False, True) if flip_y else sprite
+    if qdeg == 0:
+        res = src
+    else:
+        res = pygame.transform.rotozoom(src, qdeg, 1.0)
+    if pygame.display.get_surface() is not None:
+        res = res.convert_alpha()
+    _ROT_CACHE[key] = res
+    return res
+
+
+def make_alpha_surface(w: int, h: int) -> pygame.Surface:
+    """Create a fast SRCALPHA surface, converted if display is active."""
+    s = pygame.Surface((max(1, int(w)), max(1, int(h))), pygame.SRCALPHA)
+    if pygame.display.get_surface() is not None:
+        return s.convert_alpha()
+    return s
+
+
+def progressive_downscale(surf: pygame.Surface, target_size: Tuple[int, int]) -> pygame.Surface:
+    """Multi-step mip-chain smoothscale for ultra-clean 4X / 8X anti-aliased edges."""
+    tw, th = max(1, int(target_size[0])), max(1, int(target_size[1]))
+    cur = surf
+    while cur.get_width() > tw * 2 or cur.get_height() > th * 2:
+        nw = max(tw, cur.get_width() // 2)
+        nh = max(th, cur.get_height() // 2)
+        cur = pygame.transform.smoothscale(cur, (nw, nh))
+    if cur.get_size() != (tw, th):
+        cur = pygame.transform.smoothscale(cur, (tw, th))
+    if pygame.display.get_surface() is not None:
+        return cur.convert_alpha()
+    return cur
+
+
+def aa_polygon(surf: pygame.Surface, color, pts, aa: bool = True):
+    """Draw a filled polygon with smooth anti-aliased edges when enabled."""
+    if len(pts) < 3:
+        return
+    if aa and HAS_GFXDRAW:
+        try:
+            _gfx.filled_polygon(surf, pts, color)
+            _gfx.aapolygon(surf, pts, color)
+            return
+        except Exception:
+            pass
+    pygame.draw.polygon(surf, color, pts)
+
+
+def aa_circle(surf: pygame.Surface, color, center: Tuple[int, int], radius: int, aa: bool = True):
+    """Draw a smooth anti-aliased filled circle."""
+    r = max(1, int(radius))
+    cx, cy = int(center[0]), int(center[1])
+    if aa and HAS_GFXDRAW:
+        try:
+            _gfx.filled_circle(surf, cx, cy, r, color)
+            _gfx.aacircle(surf, cx, cy, r, color)
+            return
+        except Exception:
+            pass
+    pygame.draw.circle(surf, color, (cx, cy), r)
+
+
+def aa_ellipse(surf: pygame.Surface, color, rect, aa: bool = True):
+    """Draw a smooth anti-aliased filled ellipse."""
+    rx = max(1, int(rect[2] // 2))
+    ry = max(1, int(rect[3] // 2))
+    cx = int(rect[0] + rx)
+    cy = int(rect[1] + ry)
+    if aa and HAS_GFXDRAW:
+        try:
+            _gfx.filled_ellipse(surf, cx, cy, rx, ry, color)
+            _gfx.aaellipse(surf, cx, cy, rx, ry, color)
+            return
+        except Exception:
+            pass
+    pygame.draw.ellipse(surf, color, rect)
+
+
+def aa_lines(surf: pygame.Surface, color, pts, width: int = 2, aa: bool = True):
+    """Draw crisp anti-aliased polyline."""
+    if len(pts) < 2:
+        return
+    if aa:
+        pygame.draw.aalines(surf, color, False, pts)
+        if width >= 2:
+            pygame.draw.lines(surf, color, False, pts, width - 1)
+    else:
+        pygame.draw.lines(surf, color, False, pts, width)
+
+
+# ---------------------------------------------------------------------------
+# Game Definitions: Playable Aircraft & 50 Procedural Sectors
 # ---------------------------------------------------------------------------
 
 PLANE_SPECS: List[Dict] = [
@@ -81,9 +220,9 @@ PLANE_SPECS: List[Dict] = [
         "cannon_dmg": 25,
         "bombs": 4,
         "missiles": 2,
-        "body": (54, 74, 98),
-        "wing": (88, 120, 152),
-        "accent": (235, 176, 68),
+        "body": (54, 78, 106),
+        "wing": (92, 128, 162),
+        "accent": (244, 184, 64),
     },
     {
         "id": "ironclad",
@@ -97,9 +236,9 @@ PLANE_SPECS: List[Dict] = [
         "cannon_dmg": 30,
         "bombs": 9,
         "missiles": 3,
-        "body": (76, 94, 66),
-        "wing": (108, 128, 92),
-        "accent": (244, 132, 54),
+        "body": (76, 98, 66),
+        "wing": (112, 136, 94),
+        "accent": (248, 136, 48),
     },
     {
         "id": "raptor",
@@ -113,9 +252,9 @@ PLANE_SPECS: List[Dict] = [
         "cannon_dmg": 32,
         "bombs": 5,
         "missiles": 6,
-        "body": (48, 56, 70),
-        "wing": (84, 100, 122),
-        "accent": (84, 206, 240),
+        "body": (48, 58, 74),
+        "wing": (88, 106, 130),
+        "accent": (76, 216, 248),
     },
     {
         "id": "valkyrie",
@@ -129,9 +268,9 @@ PLANE_SPECS: List[Dict] = [
         "cannon_dmg": 28,
         "bombs": 14,
         "missiles": 5,
-        "body": (88, 86, 82),
-        "wing": (132, 130, 122),
-        "accent": (232, 74, 64),
+        "body": (92, 90, 86),
+        "wing": (138, 136, 128),
+        "accent": (236, 72, 62),
     },
     {
         "id": "mustang",
@@ -145,9 +284,9 @@ PLANE_SPECS: List[Dict] = [
         "cannon_dmg": 27,
         "bombs": 3,
         "missiles": 2,
-        "body": (146, 154, 162),
-        "wing": (176, 184, 192),
-        "accent": (218, 56, 52),
+        "body": (152, 162, 172),
+        "wing": (184, 194, 204),
+        "accent": (224, 52, 48),
     },
     {
         "id": "phantom",
@@ -161,9 +300,9 @@ PLANE_SPECS: List[Dict] = [
         "cannon_dmg": 38,
         "bombs": 8,
         "missiles": 9,
-        "body": (34, 38, 46),
-        "wing": (58, 66, 78),
-        "accent": (255, 168, 52),
+        "body": (34, 40, 50),
+        "wing": (60, 70, 84),
+        "accent": (255, 172, 48),
     },
 ]
 
@@ -174,16 +313,16 @@ BIOME_PALETTES: List[Dict] = [
     {
         "biome": "Coastal Town",
         "biome_type": "town",
-        "sky_top": (146, 180, 214),
-        "sky_bottom": (236, 242, 248),
-        "far_ridge": (152, 174, 198),
-        "mid_ridge": (104, 124, 146),
-        "ground_top": (64, 96, 62),
-        "ground_body": (36, 46, 42),
-        "tree_color": (42, 82, 54),
-        "tree_hi": (66, 114, 74),
-        "cloud": (246, 249, 252),
-        "window_col": (255, 224, 148),
+        "sky_top": (118, 162, 206),
+        "sky_bottom": (228, 240, 250),
+        "far_ridge": (140, 166, 192),
+        "mid_ridge": (94, 118, 142),
+        "ground_top": (62, 102, 58),
+        "ground_body": (34, 44, 40),
+        "tree_color": (38, 82, 50),
+        "tree_hi": (66, 120, 74),
+        "cloud": (248, 251, 255),
+        "window_col": (255, 224, 140),
         "hud_title_color": INK,
         "rain": False,
         "night": False,
@@ -191,15 +330,15 @@ BIOME_PALETTES: List[Dict] = [
     {
         "biome": "Ocean Fleet",
         "biome_type": "sea",
-        "sky_top": (84, 152, 206),
-        "sky_bottom": (208, 236, 250),
-        "far_ridge": (118, 168, 204),
-        "mid_ridge": (64, 118, 156),
-        "ground_top": (42, 134, 182),
-        "ground_body": (18, 66, 108),
+        "sky_top": (68, 140, 202),
+        "sky_bottom": (198, 232, 250),
+        "far_ridge": (108, 162, 202),
+        "mid_ridge": (56, 112, 154),
+        "ground_top": (36, 132, 186),
+        "ground_body": (14, 58, 102),
         "tree_color": (215, 242, 252),
         "tree_hi": (250, 252, 255),
-        "cloud": (246, 250, 255),
+        "cloud": (248, 252, 255),
         "window_col": (255, 230, 145),
         "hud_title_color": INK,
         "rain": False,
@@ -208,15 +347,15 @@ BIOME_PALETTES: List[Dict] = [
     {
         "biome": "Sahara Dunes",
         "biome_type": "desert",
-        "sky_top": (198, 136, 86),
-        "sky_bottom": (252, 218, 158),
-        "far_ridge": (216, 168, 116),
-        "mid_ridge": (176, 126, 78),
-        "ground_top": (214, 164, 98),
-        "ground_body": (146, 98, 52),
-        "tree_color": (68, 108, 58),
-        "tree_hi": (102, 144, 78),
-        "cloud": (254, 236, 202),
+        "sky_top": (194, 128, 76),
+        "sky_bottom": (252, 214, 150),
+        "far_ridge": (212, 162, 108),
+        "mid_ridge": (170, 118, 70),
+        "ground_top": (218, 166, 94),
+        "ground_body": (138, 90, 46),
+        "tree_color": (64, 108, 54),
+        "tree_hi": (102, 148, 78),
+        "cloud": (254, 238, 204),
         "window_col": (255, 238, 168),
         "hud_title_color": INK,
         "rain": False,
@@ -225,15 +364,15 @@ BIOME_PALETTES: List[Dict] = [
     {
         "biome": "Alpine Peaks",
         "biome_type": "mountain",
-        "sky_top": (92, 134, 184),
-        "sky_bottom": (222, 236, 248),
-        "far_ridge": (188, 206, 224),
-        "mid_ridge": (118, 138, 160),
-        "ground_top": (214, 226, 236),
-        "ground_body": (58, 68, 82),
-        "tree_color": (32, 62, 52),
-        "tree_hi": (214, 228, 240),
-        "cloud": (248, 252, 255),
+        "sky_top": (78, 124, 178),
+        "sky_bottom": (218, 234, 248),
+        "far_ridge": (182, 202, 224),
+        "mid_ridge": (108, 132, 156),
+        "ground_top": (222, 234, 244),
+        "ground_body": (52, 64, 78),
+        "tree_color": (28, 62, 50),
+        "tree_hi": (218, 232, 244),
+        "cloud": (250, 253, 255),
         "window_col": (255, 220, 142),
         "hud_title_color": INK,
         "rain": False,
@@ -242,16 +381,16 @@ BIOME_PALETTES: List[Dict] = [
     {
         "biome": "Industrial Valley",
         "biome_type": "town",
-        "sky_top": (132, 158, 182),
-        "sky_bottom": (214, 226, 234),
-        "far_ridge": (136, 154, 172),
-        "mid_ridge": (92, 108, 124),
-        "ground_top": (78, 86, 64),
-        "ground_body": (44, 44, 46),
-        "tree_color": (48, 72, 52),
-        "tree_hi": (76, 102, 72),
-        "cloud": (232, 238, 244),
-        "window_col": (255, 206, 122),
+        "sky_top": (118, 146, 174),
+        "sky_bottom": (210, 224, 234),
+        "far_ridge": (126, 146, 166),
+        "mid_ridge": (84, 102, 120),
+        "ground_top": (74, 84, 60),
+        "ground_body": (40, 42, 46),
+        "tree_color": (44, 70, 50),
+        "tree_hi": (74, 104, 70),
+        "cloud": (236, 242, 248),
+        "window_col": (255, 204, 118),
         "hud_title_color": INK,
         "rain": False,
         "night": False,
@@ -259,16 +398,16 @@ BIOME_PALETTES: List[Dict] = [
     {
         "biome": "Sunset Canyon",
         "biome_type": "desert",
-        "sky_top": (134, 78, 76),
-        "sky_bottom": (244, 186, 120),
-        "far_ridge": (148, 98, 86),
-        "mid_ridge": (96, 62, 58),
-        "ground_top": (138, 88, 56),
-        "ground_body": (68, 44, 34),
-        "tree_color": (72, 68, 44),
-        "tree_hi": (108, 94, 58),
-        "cloud": (252, 212, 168),
-        "window_col": (255, 232, 156),
+        "sky_top": (124, 68, 72),
+        "sky_bottom": (244, 180, 112),
+        "far_ridge": (142, 92, 80),
+        "mid_ridge": (92, 56, 54),
+        "ground_top": (142, 88, 54),
+        "ground_body": (62, 38, 30),
+        "tree_color": (68, 66, 40),
+        "tree_hi": (108, 94, 56),
+        "cloud": (254, 214, 168),
+        "window_col": (255, 234, 152),
         "hud_title_color": WHITE,
         "rain": False,
         "night": False,
@@ -276,16 +415,16 @@ BIOME_PALETTES: List[Dict] = [
     {
         "biome": "Stormy Highlands",
         "biome_type": "mountain",
-        "sky_top": (54, 68, 88),
-        "sky_bottom": (136, 150, 168),
-        "far_ridge": (76, 90, 108),
-        "mid_ridge": (46, 56, 68),
-        "ground_top": (48, 62, 64),
-        "ground_body": (28, 32, 38),
-        "tree_color": (30, 52, 48),
-        "tree_hi": (48, 78, 70),
-        "cloud": (142, 154, 168),
-        "window_col": (138, 224, 246),
+        "sky_top": (44, 58, 78),
+        "sky_bottom": (128, 144, 164),
+        "far_ridge": (68, 84, 102),
+        "mid_ridge": (40, 50, 64),
+        "ground_top": (46, 62, 66),
+        "ground_body": (24, 28, 36),
+        "tree_color": (26, 48, 46),
+        "tree_hi": (46, 78, 70),
+        "cloud": (136, 150, 166),
+        "window_col": (132, 224, 250),
         "hud_title_color": WHITE,
         "rain": True,
         "night": False,
@@ -293,16 +432,16 @@ BIOME_PALETTES: List[Dict] = [
     {
         "biome": "Night Outpost",
         "biome_type": "town",
-        "sky_top": (16, 24, 42),
-        "sky_bottom": (58, 74, 102),
-        "far_ridge": (34, 44, 66),
-        "mid_ridge": (22, 28, 44),
-        "ground_top": (32, 42, 54),
-        "ground_body": (18, 22, 30),
-        "tree_color": (20, 38, 36),
-        "tree_hi": (36, 64, 58),
-        "cloud": (64, 78, 102),
-        "window_col": (255, 214, 104),
+        "sky_top": (12, 20, 38),
+        "sky_bottom": (48, 66, 96),
+        "far_ridge": (28, 38, 60),
+        "mid_ridge": (18, 24, 40),
+        "ground_top": (30, 42, 56),
+        "ground_body": (14, 18, 26),
+        "tree_color": (18, 36, 34),
+        "tree_hi": (34, 64, 58),
+        "cloud": (58, 74, 98),
+        "window_col": (255, 216, 102),
         "hud_title_color": WHITE,
         "rain": True,
         "night": True,
@@ -310,15 +449,15 @@ BIOME_PALETTES: List[Dict] = [
     {
         "biome": "Deep Timberland",
         "biome_type": "forest",
-        "sky_top": (92, 138, 126),
-        "sky_bottom": (196, 224, 206),
-        "far_ridge": (74, 108, 92),
-        "mid_ridge": (44, 72, 56),
-        "ground_top": (52, 88, 48),
-        "ground_body": (30, 44, 28),
-        "tree_color": (28, 66, 38),
-        "tree_hi": (56, 108, 60),
-        "cloud": (228, 240, 232),
+        "sky_top": (80, 128, 118),
+        "sky_bottom": (190, 222, 202),
+        "far_ridge": (68, 104, 88),
+        "mid_ridge": (40, 68, 52),
+        "ground_top": (48, 88, 44),
+        "ground_body": (26, 40, 24),
+        "tree_color": (24, 62, 34),
+        "tree_hi": (54, 110, 58),
+        "cloud": (232, 244, 236),
         "window_col": (255, 222, 132),
         "hud_title_color": INK,
         "rain": False,
@@ -334,6 +473,10 @@ SECTOR_SUFFIXES = [
     "PATROL", "RIDGE", "VALLEY", "CROSSING", "CORRIDOR", "FRONT", "BASIN",
     "HIGHLANDS", "FRONTIER", "OUTPOST", "HARBOR", "PASS", "COMMAND", "BASTION",
 ]
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
 
 
 def generate_level_spec(level_num: int) -> Dict:
@@ -358,7 +501,7 @@ def generate_level_spec(level_num: int) -> Dict:
         return palette
 
     palette = dict(BIOME_PALETTES[(level_num - 1) % len(BIOME_PALETTES)])
-    tier = (level_num - 1) // 10  # 0..4 progression tiers
+    tier = (level_num - 1) // 10
     prefix = SECTOR_PREFIXES[(level_num - 1) % len(SECTOR_PREFIXES)]
     suffix = SECTOR_SUFFIXES[(level_num * 3 + tier) % len(SECTOR_SUFFIXES)]
     length = int(clamp(10400 + (level_num - 1) * 240 + rng.randint(-200, 400), 10000, 22500))
@@ -393,7 +536,7 @@ AA_BIOMES: List[Dict] = [
         "name": "SNOWY MOUNTAIN",
         "platform": "ICY TRUCK",
         "desc": "White AA on an icy truck in the snowy peaks",
-        "palette_idx": 3,  # Alpine Peaks
+        "palette_idx": 3,
         "hud_label": "BASE",
     },
     {
@@ -401,7 +544,7 @@ AA_BIOMES: List[Dict] = [
         "name": "DESERT TRAIN",
         "platform": "ARMORED TRAIN",
         "desc": "Survive while your moving supply train lasts",
-        "palette_idx": 2,  # Sahara Dunes
+        "palette_idx": 2,
         "hud_label": "TRAIN",
     },
     {
@@ -409,7 +552,7 @@ AA_BIOMES: List[Dict] = [
         "name": "SEA WARSHIP",
         "platform": "NAVAL WARSHIP",
         "desc": "Defend the fleet until your warship sinks",
-        "palette_idx": 1,  # Ocean Fleet
+        "palette_idx": 1,
         "hud_label": "SHIP",
     },
     {
@@ -417,15 +560,10 @@ AA_BIOMES: List[Dict] = [
         "name": "CITY CONVOY",
         "platform": "AA GUN-TRUCK",
         "desc": "Mounted on a city truck until it lasts",
-        "palette_idx": 0,  # Coastal Town / City
+        "palette_idx": 0,
         "hud_label": "TRUCK",
     },
 ]
-
-
-def clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(high, value))
-
 
 LEVEL_SPECS: List[Dict] = [generate_level_spec(i) for i in range(1, TOTAL_LEVELS + 1)]
 
@@ -439,12 +577,10 @@ def normalize_angle(angle: float) -> float:
 
 
 def predict_lead_angle(px: float, py: float, target, proj_speed: float, accuracy: float = 0.85) -> float:
-    """Predictive ballistic lead aiming accounting for target velocity (vx, vy) and shell gravity."""
     dx = target.x - px
     dy = (target.y if not hasattr(target, "center_y") else target.center_y) - py
     vx = getattr(target, "vx", 0.0) * accuracy
     vy = getattr(target, "vy", 0.0) * accuracy
-    # 2-step iterative time-of-flight refinement
     dist = math.hypot(dx, dy)
     t = clamp(dist / max(1.0, proj_speed), 0.0, 95.0)
     for _ in range(2):
@@ -473,9 +609,6 @@ def lighten(color: Tuple[int, int, int], factor: float = 1.24) -> Tuple[int, int
 # ---------------------------------------------------------------------------
 
 class SoundBank:
-    """Hybrid SFX engine: loads real audio from ./sounds/<name>.(wav|ogg|mp3) if present,
-    otherwise uses crisp, non-clipping procedural arcade SFX with cooldown throttling & pitch variation."""
-
     SAMPLE_RATE = 44100
     SOUNDS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds")
     NAMES = (
@@ -550,8 +683,7 @@ class SoundBank:
         peak = max((abs(s) for s in samples), default=1.0) or 1.0
         scale = min(1.0, 0.92 / peak) * vol * 32767.0
         pcm = array.array("h", (max(-32767, min(32767, int(s * scale))) for s in samples))
-        snd = pygame.mixer.Sound(buffer=pcm.tobytes())
-        return snd
+        return pygame.mixer.Sound(buffer=pcm.tobytes())
 
     def _highpass(self, samples: List[float], cutoff_hz: float) -> List[float]:
         rc = 1.0 / (2.0 * math.pi * max(40.0, cutoff_hz))
@@ -579,7 +711,6 @@ class SoundBank:
         return out
 
     def _make_cannon(self, pitch_mult: float = 1.0) -> pygame.mixer.Sound:
-        # Crisp dry mechanical snap: ultra-fast transient crack + short tight body
         dur = 0.068
         n = int(self.SAMPLE_RATE * dur)
         raw_n = [random.uniform(-1.0, 1.0) for _ in range(n)]
@@ -593,12 +724,10 @@ class SoundBank:
             env_body = math.exp(-t * 14.0)
             freq = (240.0 * pitch_mult) * math.exp(-t * 11.0) + 65.0
             phase += 2.0 * math.pi * freq / self.SAMPLE_RATE
-            s = crack[i] * env_crack * 0.85 + body_n[i] * env_body * 0.55 + math.sin(phase) * env_body * 0.35
-            out.append(s)
+            out.append(crack[i] * env_crack * 0.85 + body_n[i] * env_body * 0.55 + math.sin(phase) * env_body * 0.35)
         return self._to_sound(out, vol=self.VOLUMES["cannon"])
 
     def _make_aa_fire(self, pitch_mult: float = 1.0) -> pygame.mixer.Sound:
-        # Sharp flak breech punch: crisp bark + short low thump
         dur = 0.14
         n = int(self.SAMPLE_RATE * dur)
         raw_n = [random.uniform(-1.0, 1.0) for _ in range(n)]
@@ -615,7 +744,6 @@ class SoundBank:
         return self._to_sound(out, vol=self.VOLUMES["aa_fire"])
 
     def _make_explosion(self, pitch_mult: float = 1.0) -> pygame.mixer.Sound:
-        # Shockwave snap + crackly debris + tight sub decay (no muddy underwater drone)
         dur = 0.58
         n = int(self.SAMPLE_RATE * dur)
         raw_n = [random.uniform(-1.0, 1.0) for _ in range(n)]
@@ -669,7 +797,6 @@ class SoundBank:
         return self._to_sound(out, vol=self.VOLUMES["missile"])
 
     def _make_bomb_drop(self) -> pygame.mixer.Sound:
-        # Clean pneumatic latch clunk + subtle descending air whoosh
         dur = 0.28
         n = int(self.SAMPLE_RATE * dur)
         raw_n = [random.uniform(-1.0, 1.0) for _ in range(n)]
@@ -686,7 +813,6 @@ class SoundBank:
         return self._to_sound(out, vol=self.VOLUMES["bomb_drop"])
 
     def _make_hit(self, pitch_mult: float = 1.0) -> pygame.mixer.Sound:
-        # Tight dry metallic tick
         dur = 0.042
         n = int(self.SAMPLE_RATE * dur)
         out = []
@@ -713,7 +839,6 @@ class SoundBank:
         return self._to_sound(out, vol=self.VOLUMES["click"])
 
     def _make_win(self) -> pygame.mixer.Sound:
-        # Crisp bright triad chime
         dur = 0.42
         n = int(self.SAMPLE_RATE * dur)
         out = [0.0] * n
@@ -726,7 +851,6 @@ class SoundBank:
         return self._to_sound(out, vol=self.VOLUMES["win"])
 
     def _make_alarm(self) -> pygame.mixer.Sound:
-        # Tight double-pip tactical alert
         dur = 0.24
         n = int(self.SAMPLE_RATE * dur)
         out = []
@@ -769,136 +893,280 @@ class SoundBank:
 
 
 # ---------------------------------------------------------------------------
-# Procedural 2.5D Colored Sprites
+# Sharp Tactical 2.5D Sprites (crisp ink outlines, panel lines, glass glints)
 # ---------------------------------------------------------------------------
 
 class Art:
-    """3x-supersampled procedural sprites downscaled via smoothscale for silky, anti-aliased edges."""
+    """Multi-level (OFF/2X/4X/8X) progressively supersampled 2.5D procedural sprites."""
+    aa_level: int = 4
+
+    @classmethod
+    def _supersample(cls, size: Tuple[int, int], draw_fn) -> pygame.Surface:
+        SS = max(1, int(cls.aa_level))
+        hi = pygame.Surface((size[0] * SS, size[1] * SS), pygame.SRCALPHA)
+        draw_fn(hi, SS)
+        if SS == 1:
+            if pygame.display.get_surface() is not None:
+                return hi.convert_alpha()
+            return hi
+        return progressive_downscale(hi, size)
 
     @staticmethod
-    def _supersample(size: Tuple[int, int], draw_fn) -> pygame.Surface:
-        SS = 3
-        hi_surf = pygame.Surface((size[0] * SS, size[1] * SS), pygame.SRCALPHA)
-        draw_fn(hi_surf, SS)
-        return pygame.transform.smoothscale(hi_surf, size)
+    def _poly(surf, fill, pts, ss, outline=None, width=1):
+        spts = [(int(x * ss), int(y * ss)) for x, y in pts]
+        pygame.draw.polygon(surf, fill, spts)
+        # Subtle tonal edge instead of jagged heavy black outline
+        edge_col = outline if outline is not None else darken(fill[:3], 0.72)
+        if edge_col:
+            pygame.draw.polygon(surf, edge_col, spts, max(1, int(max(1, width) * max(1, ss // 2))))
+
+    @classmethod
+    def make_cloud(cls, width: int, color: Tuple[int, int, int]) -> pygame.Surface:
+        h = max(24, int(width * 0.42))
+        w = max(48, int(width))
+        shadow = darken(color, 0.84)
+        hi = lighten(color, 1.07)
+
+        def draw_it(surf, ss):
+            W, H = w * ss, h * ss
+            base_y = int(H * 0.62)
+            # Soft ambient underside shadow
+            pygame.draw.ellipse(surf, (*shadow, 210), (int(W * 0.04), int(H * 0.56), int(W * 0.92), int(H * 0.36)))
+            # Main volumetric puffs
+            pygame.draw.ellipse(surf, (*color, 245), (int(W * 0.03), int(H * 0.44), int(W * 0.94), int(H * 0.42)))
+            pygame.draw.ellipse(surf, (*color, 250), (int(W * 0.14), int(H * 0.18), int(W * 0.44), int(H * 0.54)))
+            pygame.draw.ellipse(surf, (*color, 248), (int(W * 0.42), int(H * 0.10), int(W * 0.36), int(H * 0.56)))
+            pygame.draw.ellipse(surf, (*color, 242), (int(W * 0.62), int(H * 0.30), int(W * 0.28), int(H * 0.44)))
+            # Sunlit top crown highlights
+            pygame.draw.ellipse(surf, (*hi, 235), (int(W * 0.20), int(H * 0.20), int(W * 0.32), int(H * 0.28)))
+            pygame.draw.ellipse(surf, (*hi, 240), (int(W * 0.46), int(H * 0.12), int(W * 0.26), int(H * 0.26)))
+            # Clean flat atmospheric cloud base
+            pygame.draw.rect(surf, (*shadow, 150), (int(W * 0.09), base_y + int(H * 0.18), int(W * 0.82), int(H * 0.06)))
+
+        return cls._supersample((w, h), draw_it)
+
+    @classmethod
+    def make_sun_disc(cls, btype: str, is_night: bool, sky_top: Tuple[int, int, int]) -> pygame.Surface:
+        size = 180
+        def draw_it(surf, ss):
+            c = (size * ss) // 2
+            if is_night:
+                # Soft glowing moon aura
+                for r, a in ((76, 16), (60, 28), (46, 46)):
+                    pygame.draw.circle(surf, (190, 216, 255, a), (c, c), r * ss)
+                pygame.draw.circle(surf, (236, 244, 255, 255), (c, c), 30 * ss)
+                pygame.draw.circle(surf, (*sky_top, 255), (c + 12 * ss, c - 6 * ss), 25 * ss)
+            else:
+                halo = (255, 194, 112) if btype == "desert" else (255, 232, 174)
+                for r, a in ((86, 14), (70, 24), (56, 42), (44, 72)):
+                    pygame.draw.circle(surf, (*halo, a), (c, c), r * ss)
+                pygame.draw.circle(surf, (*halo, 220), (c, c), 34 * ss)
+                pygame.draw.circle(surf, (255, 250, 232, 255), (c, c), 27 * ss)
+        return cls._supersample((size, size), draw_it)
+
+    @classmethod
+    def make_tree(cls, btype: str, tree_col, tree_hi) -> pygame.Surface:
+        if btype == "desert":
+            def draw_cactus(surf, ss):
+                pygame.draw.rect(surf, tree_col, (12*ss, 8*ss, 6*ss, 32*ss), border_radius=3*ss)
+                pygame.draw.rect(surf, tree_hi, (12*ss, 8*ss, 3*ss, 30*ss), border_radius=2*ss)
+                pygame.draw.rect(surf, tree_col, (4*ss, 16*ss, 9*ss, 5*ss), border_radius=2*ss)
+                pygame.draw.rect(surf, tree_col, (4*ss, 10*ss, 4*ss, 11*ss), border_radius=2*ss)
+                pygame.draw.rect(surf, tree_col, (17*ss, 20*ss, 8*ss, 5*ss), border_radius=2*ss)
+                pygame.draw.rect(surf, tree_col, (21*ss, 13*ss, 4*ss, 12*ss), border_radius=2*ss)
+            return cls._supersample((30, 42), draw_cactus)
+
+        dark_t = darken(tree_col, 0.72)
+        def draw_pine(surf, ss):
+            pygame.draw.rect(surf, (74, 52, 36), (17*ss, 38*ss, 6*ss, 14*ss))
+            tiers = [
+                (20, 4, 34, 24),
+                (20, 14, 37, 34),
+                (20, 24, 39, 44),
+            ]
+            for cx, top_y, bot_w, bot_y in tiers:
+                hw = bot_w // 2
+                # Right shaded side
+                pygame.draw.polygon(surf, dark_t, [(cx*ss, top_y*ss), ((cx+hw)*ss, bot_y*ss), (cx*ss, bot_y*ss)])
+                # Left sunlit side
+                pygame.draw.polygon(surf, tree_col, [(cx*ss, top_y*ss), (cx*ss, bot_y*ss), ((cx-hw)*ss, bot_y*ss)])
+                if btype == "mountain":
+                    pygame.draw.polygon(surf, tree_hi, [(cx*ss, top_y*ss), ((cx+hw//2)*ss, (top_y+9)*ss), ((cx-hw//2)*ss, (top_y+9)*ss)])
+                else:
+                    pygame.draw.polygon(surf, tree_hi, [(cx*ss, top_y*ss), ((cx-2)*ss, (top_y+12)*ss), ((cx-hw+2)*ss, (bot_y-2)*ss)])
+        return cls._supersample((40, 52), draw_pine)
+
+    @classmethod
+    def make_glow(cls, radius: int, color: Tuple[int, int, int]) -> pygame.Surface:
+        d = radius * 2
+        def draw_it(surf, ss):
+            c = radius * ss
+            steps = 10
+            for i in range(steps, 0, -1):
+                r = int((radius * i / steps) * ss)
+                t = 1.0 - (i / steps)
+                a = int(165 * (t ** 1.35))
+                pygame.draw.circle(surf, (*color, a), (c, c), r)
+        return cls._supersample((d, d), draw_it)
 
     @staticmethod
     def plane(
         model_id: str = "sparrow",
-        body=(54, 74, 98),
-        wing=(88, 120, 152),
-        accent=(235, 176, 68),
+        body=(54, 78, 106),
+        wing=(92, 128, 162),
+        accent=(244, 184, 64),
         is_enemy: bool = False,
     ) -> pygame.Surface:
-        hi = lighten(body, 1.32)
-        lo = darken(body, 0.64)
-        canopy = (255, 120, 96) if is_enemy else (112, 228, 255)
-
-        def spts(pts, ss):
-            return [(int(x * ss), int(y * ss)) for x, y in pts]
+        hi = lighten(body, 1.38)
+        lo = darken(body, 0.58)
+        canopy = (255, 106, 86) if is_enemy else (112, 232, 255)
+        canopy_glint = (255, 210, 195) if is_enemy else (225, 250, 255)
 
         if model_id == "ironclad":
             def draw_it(surf, ss):
-                pygame.draw.polygon(surf, darken(wing, 0.75), spts([(32, 13), (54, 13), (46, 5), (28, 5)], ss))
-                pygame.draw.polygon(surf, body, spts([(6, 14), (24, 12), (66, 12), (76, 17), (64, 23), (16, 23), (6, 20)], ss))
-                pygame.draw.polygon(surf, hi, spts([(18, 12), (64, 12), (68, 15), (18, 15)], ss))
-                pygame.draw.polygon(surf, lo, spts([(14, 20), (66, 20), (62, 23), (16, 23)], ss))
-                pygame.draw.polygon(surf, canopy, spts([(44, 12), (58, 12), (61, 16), (41, 16)], ss))
-                pygame.draw.polygon(surf, body, spts([(5, 15), (19, 13), (10, 2), (3, 3)], ss))
-                pygame.draw.line(surf, accent, (6 * ss, 14 * ss), (10 * ss, 4 * ss), 2 * ss)
-                pygame.draw.polygon(surf, wing, spts([(26, 17), (56, 17), (50, 32), (25, 32)], ss))
-                pygame.draw.line(surf, accent, (27 * ss, 29 * ss), (49 * ss, 29 * ss), 2 * ss)
-                pygame.draw.rect(surf, STEEL, (12 * ss, 6 * ss, 16 * ss, 7 * ss), border_radius=2 * ss)
-                pygame.draw.line(surf, STEEL_LIGHT, (74 * ss, 19 * ss), (84 * ss, 19 * ss), 3 * ss)
-            return Art._supersample((86, 36), draw_it)
+                Art._poly(surf, darken(wing, 0.72), [(32, 13), (54, 13), (46, 5), (28, 5)], ss)
+                Art._poly(surf, body, [(6, 14), (24, 12), (66, 12), (76, 17), (64, 23), (16, 23), (6, 20)], ss)
+                pygame.draw.polygon(surf, hi, [(18*ss, 12*ss), (64*ss, 12*ss), (68*ss, 15*ss), (18*ss, 15*ss)])
+                pygame.draw.polygon(surf, lo, [(14*ss, 20*ss), (66*ss, 20*ss), (62*ss, 23*ss), (16*ss, 23*ss)])
+                pygame.draw.line(surf, darken(body, 0.45), (34*ss, 13*ss), (34*ss, 22*ss), ss)
+                pygame.draw.line(surf, darken(body, 0.45), (50*ss, 13*ss), (50*ss, 22*ss), ss)
+                Art._poly(surf, canopy, [(44, 11), (58, 12), (61, 16), (41, 16)], ss)
+                pygame.draw.line(surf, canopy_glint, (46*ss, 13*ss), (55*ss, 13*ss), ss)
+                Art._poly(surf, body, [(5, 15), (19, 13), (10, 2), (3, 3)], ss)
+                pygame.draw.line(surf, accent, (6*ss, 14*ss), (10*ss, 4*ss), 2*ss)
+                Art._poly(surf, wing, [(26, 17), (56, 17), (50, 32), (25, 32)], ss)
+                pygame.draw.line(surf, accent, (27*ss, 29*ss), (49*ss, 29*ss), 2*ss)
+                pygame.draw.rect(surf, STEEL, (12*ss, 6*ss, 16*ss, 7*ss), border_radius=2*ss)
+                pygame.draw.rect(surf, OUTLINE, (12*ss, 6*ss, 16*ss, 7*ss), ss, border_radius=2*ss)
+                pygame.draw.line(surf, STEEL_LIGHT, (74*ss, 19*ss), (85*ss, 19*ss), 2*ss)
+                pygame.draw.circle(surf, ORANGE, (5*ss, 17*ss), 2*ss)
+            return Art._supersample((88, 36), draw_it)
 
         if model_id == "raptor":
             def draw_it(surf, ss):
-                pygame.draw.polygon(surf, darken(wing, 0.72), spts([(28, 12), (48, 12), (34, 4), (22, 5)], ss))
-                pygame.draw.polygon(surf, body, spts([(4, 15), (26, 11), (56, 11), (80, 15), (58, 19), (18, 20), (4, 17)], ss))
-                pygame.draw.polygon(surf, hi, spts([(24, 11), (56, 11), (74, 14), (22, 14)], ss))
-                pygame.draw.polygon(surf, canopy, spts([(46, 11), (60, 12), (63, 15), (43, 15)], ss))
-                pygame.draw.polygon(surf, body, spts([(4, 15), (21, 12), (10, 2), (3, 4)], ss))
-                pygame.draw.polygon(surf, wing, spts([(20, 16), (54, 15), (34, 27), (18, 26)], ss))
-                pygame.draw.line(surf, accent, (22 * ss, 23 * ss), (39 * ss, 23 * ss), 2 * ss)
-                pygame.draw.circle(surf, ORANGE, (4 * ss, 16 * ss), 3 * ss)
-                pygame.draw.circle(surf, YELLOW, (4 * ss, 16 * ss), 1 * ss)
-            return Art._supersample((84, 30), draw_it)
+                Art._poly(surf, darken(wing, 0.70), [(28, 12), (48, 12), (34, 4), (22, 5)], ss)
+                Art._poly(surf, body, [(4, 15), (26, 11), (56, 11), (82, 15), (58, 19), (18, 20), (4, 17)], ss)
+                pygame.draw.polygon(surf, hi, [(24*ss, 11*ss), (56*ss, 11*ss), (74*ss, 14*ss), (22*ss, 14*ss)])
+                pygame.draw.polygon(surf, lo, [(18*ss, 17*ss), (62*ss, 17*ss), (56*ss, 19*ss), (18*ss, 20*ss)])
+                Art._poly(surf, canopy, [(46, 10), (60, 11), (63, 15), (43, 15)], ss)
+                pygame.draw.line(surf, canopy_glint, (48*ss, 12*ss), (58*ss, 12*ss), ss)
+                Art._poly(surf, body, [(4, 15), (21, 12), (10, 2), (3, 4)], ss)
+                Art._poly(surf, wing, [(20, 16), (54, 15), (34, 27), (18, 26)], ss)
+                pygame.draw.line(surf, accent, (22*ss, 23*ss), (39*ss, 23*ss), 2*ss)
+                pygame.draw.line(surf, hi, (34*ss, 12*ss), (30*ss, 19*ss), ss)
+                pygame.draw.circle(surf, ORANGE, (4*ss, 16*ss), 3*ss)
+                pygame.draw.circle(surf, YELLOW, (4*ss, 16*ss), 2*ss)
+            return Art._supersample((86, 30), draw_it)
 
         if model_id == "valkyrie":
             def draw_it(surf, ss):
-                pygame.draw.polygon(surf, darken(wing, 0.76), spts([(36, 14), (62, 14), (50, 4), (38, 4)], ss))
-                pygame.draw.polygon(surf, body, spts([(4, 17), (20, 12), (76, 12), (93, 18), (78, 25), (18, 25), (4, 21)], ss))
-                pygame.draw.polygon(surf, hi, spts([(20, 12), (76, 12), (85, 16), (18, 16)], ss))
-                pygame.draw.polygon(surf, lo, spts([(14, 21), (80, 21), (76, 25), (18, 25)], ss))
-                pygame.draw.polygon(surf, canopy, spts([(64, 12), (79, 13), (84, 18), (60, 18)], ss))
-                pygame.draw.polygon(surf, body, spts([(4, 18), (26, 13), (14, 1), (4, 2)], ss))
-                pygame.draw.polygon(surf, wing, spts([(30, 19), (66, 19), (50, 35), (38, 35)], ss))
-                pygame.draw.rect(surf, accent, (42 * ss, 21 * ss, 14 * ss, 5 * ss), border_radius=2 * ss)
+                Art._poly(surf, darken(wing, 0.72), [(36, 14), (62, 14), (50, 4), (38, 4)], ss)
+                Art._poly(surf, body, [(4, 17), (20, 12), (76, 12), (94, 18), (78, 25), (18, 25), (4, 21)], ss)
+                pygame.draw.polygon(surf, hi, [(20*ss, 12*ss), (76*ss, 12*ss), (85*ss, 16*ss), (18*ss, 16*ss)])
+                pygame.draw.polygon(surf, lo, [(14*ss, 21*ss), (80*ss, 21*ss), (76*ss, 25*ss), (18*ss, 25*ss)])
+                pygame.draw.line(surf, darken(body, 0.45), (38*ss, 12*ss), (38*ss, 24*ss), ss)
+                pygame.draw.line(surf, darken(body, 0.45), (58*ss, 12*ss), (58*ss, 24*ss), ss)
+                Art._poly(surf, canopy, [(64, 12), (79, 13), (84, 18), (60, 18)], ss)
+                pygame.draw.line(surf, canopy_glint, (66*ss, 14*ss), (78*ss, 14*ss), ss)
+                Art._poly(surf, body, [(4, 18), (26, 13), (14, 1), (4, 2)], ss)
+                Art._poly(surf, wing, [(30, 19), (66, 19), (50, 35), (38, 35)], ss)
+                pygame.draw.rect(surf, accent, (42*ss, 21*ss, 14*ss, 5*ss), border_radius=2*ss)
+                pygame.draw.rect(surf, OUTLINE, (42*ss, 21*ss, 14*ss, 5*ss), ss, border_radius=2*ss)
+                pygame.draw.circle(surf, ORANGE, (4*ss, 19*ss), 2*ss)
             return Art._supersample((98, 38), draw_it)
 
         if model_id == "mustang":
             def draw_it(surf, ss):
-                pygame.draw.polygon(surf, darken(wing, 0.75), spts([(30, 13), (48, 13), (38, 5), (30, 5)], ss))
-                pygame.draw.polygon(surf, body, spts([(6, 14), (22, 11), (58, 11), (72, 15), (58, 19), (20, 19), (6, 17)], ss))
-                pygame.draw.polygon(surf, hi, spts([(22, 11), (58, 11), (66, 14), (22, 14)], ss))
-                pygame.draw.polygon(surf, accent, spts([(62, 11), (74, 15), (62, 19)], ss))
-                pygame.draw.line(surf, OFF_WHITE, (74 * ss, 6 * ss), (74 * ss, 24 * ss), 2 * ss)
-                pygame.draw.polygon(surf, canopy, spts([(32, 10), (46, 10), (48, 14), (30, 14)], ss))
-                pygame.draw.polygon(surf, body, spts([(6, 14), (19, 11), (11, 2), (4, 3)], ss))
-                pygame.draw.polygon(surf, wing, spts([(28, 16), (52, 15), (42, 28), (34, 28)], ss))
-                pygame.draw.line(surf, accent, (34 * ss, 25 * ss), (44 * ss, 25 * ss), 2 * ss)
-            return Art._supersample((78, 30), draw_it)
+                Art._poly(surf, darken(wing, 0.72), [(30, 13), (48, 13), (38, 5), (30, 5)], ss)
+                Art._poly(surf, body, [(6, 14), (22, 11), (58, 11), (72, 15), (58, 19), (20, 19), (6, 17)], ss)
+                pygame.draw.polygon(surf, hi, [(22*ss, 11*ss), (58*ss, 11*ss), (66*ss, 14*ss), (22*ss, 14*ss)])
+                Art._poly(surf, accent, [(62, 11), (74, 15), (62, 19)], ss)
+                pygame.draw.line(surf, WHITE, (74*ss, 5*ss), (74*ss, 25*ss), 2*ss)
+                Art._poly(surf, canopy, [(32, 9), (46, 10), (48, 14), (30, 14)], ss)
+                pygame.draw.line(surf, canopy_glint, (34*ss, 11*ss), (44*ss, 11*ss), ss)
+                Art._poly(surf, body, [(6, 14), (19, 11), (11, 2), (4, 3)], ss)
+                Art._poly(surf, wing, [(28, 16), (52, 15), (42, 28), (34, 28)], ss)
+                pygame.draw.line(surf, accent, (34*ss, 25*ss), (44*ss, 25*ss), 2*ss)
+            return Art._supersample((80, 30), draw_it)
 
         if model_id == "phantom":
             def draw_it(surf, ss):
-                pygame.draw.polygon(surf, darken(wing, 0.7), spts([(18, 12), (46, 12), (24, 4), (14, 5)], ss))
-                pygame.draw.polygon(surf, body, spts([(2, 14), (26, 10), (62, 10), (94, 14), (64, 18), (20, 19), (2, 16)], ss))
-                pygame.draw.polygon(surf, hi, spts([(28, 10), (62, 10), (90, 13), (26, 13)], ss))
-                pygame.draw.polygon(surf, accent, spts([(54, 10), (66, 11), (69, 14), (50, 14)], ss))
-                pygame.draw.polygon(surf, body, spts([(2, 14), (20, 11), (8, 2), (1, 3)], ss))
-                pygame.draw.polygon(surf, wing, spts([(14, 16), (52, 15), (24, 26), (12, 25)], ss))
-                pygame.draw.circle(surf, ORANGE, (3 * ss, 15 * ss), 4 * ss)
-                pygame.draw.circle(surf, YELLOW, (3 * ss, 15 * ss), 2 * ss)
-            return Art._supersample((96, 28), draw_it)
+                Art._poly(surf, darken(wing, 0.68), [(18, 12), (46, 12), (24, 4), (14, 5)], ss)
+                Art._poly(surf, body, [(2, 14), (26, 10), (62, 10), (95, 14), (64, 18), (20, 19), (2, 16)], ss)
+                pygame.draw.polygon(surf, hi, [(28*ss, 10*ss), (62*ss, 10*ss), (90*ss, 13*ss), (26*ss, 13*ss)])
+                Art._poly(surf, accent, [(54, 10), (66, 11), (69, 14), (50, 14)], ss)
+                Art._poly(surf, body, [(2, 14), (20, 11), (8, 2), (1, 3)], ss)
+                Art._poly(surf, wing, [(14, 16), (52, 15), (24, 26), (12, 25)], ss)
+                pygame.draw.circle(surf, ORANGE, (3*ss, 15*ss), 4*ss)
+                pygame.draw.circle(surf, YELLOW, (3*ss, 15*ss), 2*ss)
+            return Art._supersample((98, 28), draw_it)
 
         def draw_sparrow(surf, ss):
-            pygame.draw.polygon(surf, darken(wing, 0.76), spts([(28, 12), (48, 12), (38, 4), (30, 4)], ss))
-            pygame.draw.polygon(surf, body, spts([(4, 14), (20, 11), (56, 12), (72, 16), (58, 20), (18, 20), (5, 18)], ss))
-            pygame.draw.polygon(surf, hi, spts([(20, 11), (56, 12), (66, 15), (18, 15)], ss))
-            pygame.draw.polygon(surf, lo, spts([(16, 18), (58, 18), (54, 20), (18, 20)], ss))
-            pygame.draw.polygon(surf, canopy, spts([(36, 11), (50, 12), (53, 15), (33, 15)], ss))
-            pygame.draw.polygon(surf, body, spts([(4, 15), (19, 12), (10, 2), (3, 3)], ss))
-            pygame.draw.polygon(surf, wing, spts([(24, 16), (51, 15), (38, 29), (30, 29)], ss))
-            pygame.draw.line(surf, accent, (30 * ss, 26 * ss), (40 * ss, 26 * ss), 2 * ss)
-            pygame.draw.circle(surf, accent, (70 * ss, 16 * ss), 2 * ss)
-        return Art._supersample((78, 32), draw_sparrow)
+            Art._poly(surf, darken(wing, 0.72), [(28, 12), (48, 12), (38, 4), (30, 4)], ss)
+            Art._poly(surf, body, [(4, 14), (20, 11), (56, 12), (74, 16), (58, 20), (18, 20), (5, 18)], ss)
+            pygame.draw.polygon(surf, hi, [(20*ss, 11*ss), (56*ss, 12*ss), (66*ss, 15*ss), (18*ss, 15*ss)])
+            pygame.draw.polygon(surf, lo, [(16*ss, 18*ss), (58*ss, 18*ss), (54*ss, 20*ss), (18*ss, 20*ss)])
+            Art._poly(surf, canopy, [(36, 10), (50, 11), (53, 15), (33, 15)], ss)
+            pygame.draw.line(surf, canopy_glint, (38*ss, 12*ss), (48*ss, 12*ss), ss)
+            Art._poly(surf, body, [(4, 15), (19, 12), (10, 2), (3, 3)], ss)
+            Art._poly(surf, wing, [(24, 16), (51, 15), (38, 29), (30, 29)], ss)
+            pygame.draw.line(surf, accent, (30*ss, 26*ss), (40*ss, 26*ss), 2*ss)
+            pygame.draw.circle(surf, accent, (71*ss, 16*ss), 2*ss)
+            pygame.draw.circle(surf, ORANGE, (4*ss, 16*ss), 2*ss)
+        return Art._supersample((80, 32), draw_sparrow)
 
     @staticmethod
-    def turret_base(is_player: bool = False) -> pygame.Surface:
-        base_col = (68, 94, 118) if is_player else OLIVE
-        side_col = darken(base_col, 0.68)
-        top_col = lighten(base_col, 1.25)
+    def boss_plane() -> pygame.Surface:
+        def draw_it(surf, ss):
+            Art._poly(surf, (46, 22, 28), [(4, 26), (38, 14), (110, 14), (144, 26), (118, 38), (34, 38)], ss)
+            pygame.draw.polygon(surf, (96, 36, 42), [(24*ss, 14*ss), (110*ss, 14*ss), (132*ss, 22*ss), (20*ss, 22*ss)])
+            pygame.draw.line(surf, (154, 62, 66), (26*ss, 15*ss), (112*ss, 15*ss), ss)
+            Art._poly(surf, (255, 84, 58), [(92, 16), (118, 18), (124, 24), (86, 24)], ss)
+            Art._poly(surf, (42, 20, 24), [(4, 24), (34, 18), (16, 2), (4, 4)], ss)
+            Art._poly(surf, (112, 40, 44), [(44, 26), (98, 26), (74, 48), (54, 48)], ss)
+            pygame.draw.circle(surf, YELLOW, (8*ss, 26*ss), 5*ss)
+            pygame.draw.circle(surf, ORANGE, (8*ss, 26*ss), 3*ss)
+            for rx in (52, 72, 92):
+                pygame.draw.circle(surf, (255, 198, 96), (rx*ss, 30*ss), 2*ss)
+        return Art._supersample((148, 52), draw_it)
+
+    @staticmethod
+    def turret_base(is_player: bool = False, snow: bool = False) -> pygame.Surface:
+        if snow:
+            base_col, side_col, top_col, eye_col = (232, 242, 250), (174, 194, 214), WHITE, CYAN
+        elif is_player:
+            base_col, side_col, top_col, eye_col = (68, 98, 126), (46, 68, 90), (118, 156, 190), CYAN
+        else:
+            base_col, side_col, top_col, eye_col = OLIVE, darken(OLIVE, 0.65), lighten(OLIVE, 1.32), RED
 
         def draw_it(surf, ss):
-            pygame.draw.polygon(surf, side_col, [(48*ss, 29*ss), (66*ss, 29*ss), (72*ss, 48*ss), (48*ss, 48*ss)])
-            pygame.draw.polygon(surf, base_col, [(6*ss, 48*ss), (14*ss, 29*ss), (52*ss, 29*ss), (58*ss, 48*ss)])
+            Art._poly(surf, side_col, [(48, 29), (66, 29), (72, 48), (48, 48)], ss)
+            Art._poly(surf, base_col, [(6, 48), (14, 29), (52, 29), (58, 48)], ss)
             pygame.draw.line(surf, top_col, (14*ss, 29*ss), (52*ss, 29*ss), 2*ss)
-            pygame.draw.circle(surf, darken(STEEL, 0.8), (38*ss, 27*ss), 19*ss)
-            pygame.draw.circle(surf, STEEL, (35*ss, 25*ss), 18*ss)
-            pygame.draw.arc(surf, STEEL_LIGHT, (20*ss, 10*ss, 30*ss, 28*ss), 0.4, math.pi - 0.3, 2*ss)
-            pygame.draw.circle(surf, CYAN if is_player else RED, (35*ss, 19*ss), 3*ss)
+            pygame.draw.circle(surf, darken(STEEL, 0.78), (38*ss, 27*ss), 19*ss)
+            pygame.draw.circle(surf, OUTLINE, (38*ss, 27*ss), 19*ss, ss)
+            pygame.draw.circle(surf, STEEL if not snow else (240, 246, 252), (35*ss, 25*ss), 18*ss)
+            pygame.draw.circle(surf, OUTLINE, (35*ss, 25*ss), 18*ss, ss)
+            pygame.draw.arc(surf, STEEL_LIGHT if not snow else WHITE, (20*ss, 10*ss, 30*ss, 28*ss), 0.4, math.pi - 0.3, 2*ss)
+            pygame.draw.circle(surf, eye_col, (35*ss, 19*ss), 3*ss)
         return Art._supersample((76, 50), draw_it)
 
     @staticmethod
-    def barrel(is_player: bool = False) -> pygame.Surface:
-        main = (104, 128, 154) if is_player else STEEL
+    def barrel(is_player: bool = False, snow: bool = False) -> pygame.Surface:
+        if snow:
+            main, tip, hi = (224, 236, 248), (108, 162, 212), WHITE
+        elif is_player:
+            main, tip, hi = (98, 126, 156), ORANGE, STEEL_LIGHT
+        else:
+            main, tip, hi = STEEL, RED_DARK, STEEL_LIGHT
 
         def draw_it(surf, ss):
             pygame.draw.rect(surf, main, (0, 2*ss, 48*ss, 6*ss), border_radius=2*ss)
-            pygame.draw.line(surf, STEEL_LIGHT, (2*ss, 3*ss), (46*ss, 3*ss), ss)
-            pygame.draw.rect(surf, ORANGE if is_player else RED_DARK, (46*ss, 1*ss, 12*ss, 8*ss), border_radius=ss)
-            pygame.draw.circle(surf, STEEL_LIGHT, (4*ss, 5*ss), 3*ss)
+            pygame.draw.rect(surf, OUTLINE, (0, 2*ss, 48*ss, 6*ss), ss, border_radius=2*ss)
+            pygame.draw.line(surf, hi, (2*ss, 3*ss), (46*ss, 3*ss), ss)
+            pygame.draw.rect(surf, tip, (46*ss, 1*ss, 12*ss, 8*ss), border_radius=ss)
+            pygame.draw.rect(surf, OUTLINE, (46*ss, 1*ss, 12*ss, 8*ss), ss, border_radius=ss)
+            pygame.draw.circle(surf, hi, (4*ss, 5*ss), 3*ss)
         return Art._supersample((60, 10), draw_it)
 
 
@@ -921,60 +1189,60 @@ class Particle:
         if self.kind == "smoke":
             self.vx = random.uniform(-0.45, 0.45)
             self.vy = random.uniform(-1.0, -0.25)
-            self.life = self.max_life = random.randint(34, 54)
-            self.size = random.uniform(3.0, 6.0)
+            self.life = self.max_life = random.randint(30, 48)
+            self.size = random.uniform(3.0, 5.5)
         elif self.kind == "trail":
             self.vx = random.uniform(-0.2, 0.2)
             self.vy = random.uniform(-0.2, 0.2)
-            self.life = self.max_life = 28
-            self.size = random.uniform(3.5, 5.5)
+            self.life = self.max_life = 24
+            self.size = random.uniform(3.0, 5.0)
         elif self.kind == "fire":
             ang = random.uniform(0, 2 * math.pi)
-            spd = random.uniform(0.9, 4.4)
+            spd = random.uniform(1.0, 4.6)
             self.vx = math.cos(ang) * spd
             self.vy = math.sin(ang) * spd
-            self.life = self.max_life = random.randint(16, 30)
-            self.size = random.uniform(3.2, 7.2)
+            self.life = self.max_life = random.randint(15, 26)
+            self.size = random.uniform(3.0, 6.8)
         elif self.kind == "dirt":
             self.vx = random.uniform(-2.8, 2.8)
             self.vy = random.uniform(-5.0, -1.2)
-            self.life = self.max_life = random.randint(24, 40)
-            self.size = random.uniform(2.0, 4.6)
+            self.life = self.max_life = random.randint(24, 38)
+            self.size = random.uniform(2.2, 4.4)
         elif self.kind == "ring":
             self.vx = 0.0
             self.vy = 0.0
-            self.life = self.max_life = 22
+            self.life = self.max_life = 20
             self.size = 6.0
         elif self.kind == "rubble":
             self.vx = random.uniform(-3.6, 3.6)
             self.vy = random.uniform(-6.2, -1.4)
-            self.life = self.max_life = random.randint(38, 60)
-            self.size = random.uniform(3.0, 5.8)
+            self.life = self.max_life = random.randint(34, 54)
+            self.size = random.uniform(3.0, 5.6)
         elif self.kind == "water":
             self.vx = random.uniform(-3.2, 3.2)
             self.vy = random.uniform(-9.8, -4.0)
-            self.life = self.max_life = random.randint(28, 48)
-            self.size = random.uniform(3.2, 6.8)
+            self.life = self.max_life = random.randint(26, 44)
+            self.size = random.uniform(3.0, 6.4)
         elif self.kind == "snow":
             self.vx = random.uniform(-3.8, 3.8)
             self.vy = random.uniform(-6.8, -1.8)
-            self.life = self.max_life = random.randint(28, 48)
-            self.size = random.uniform(3.0, 6.2)
+            self.life = self.max_life = random.randint(26, 44)
+            self.size = random.uniform(2.8, 5.8)
         elif self.kind == "sand":
             self.vx = random.uniform(-4.0, 4.0)
             self.vy = random.uniform(-6.2, -1.6)
-            self.life = self.max_life = random.randint(30, 50)
-            self.size = random.uniform(3.2, 6.5)
+            self.life = self.max_life = random.randint(26, 46)
+            self.size = random.uniform(3.0, 6.2)
         elif self.kind == "leaf":
             self.vx = random.uniform(-3.4, 3.4)
             self.vy = random.uniform(-5.8, -1.4)
-            self.life = self.max_life = random.randint(36, 58)
-            self.size = random.uniform(2.6, 5.2)
-        else:  # debris
+            self.life = self.max_life = random.randint(32, 52)
+            self.size = random.uniform(2.6, 5.0)
+        else:
             self.vx = random.uniform(-3.8, 3.8)
             self.vy = random.uniform(-5.6, -1.0)
-            self.life = self.max_life = random.randint(32, 54)
-            self.size = random.uniform(2.4, 4.5)
+            self.life = self.max_life = random.randint(28, 48)
+            self.size = random.uniform(2.4, 4.4)
 
     def update(self):
         self.x += self.vx
@@ -986,11 +1254,11 @@ class Particle:
         elif self.kind == "trail":
             self.size = max(0.8, self.size - 0.14)
         elif self.kind == "ring":
-            self.size += 4.5
+            self.size += 4.8
         else:
             self.vx *= 0.94
             self.vy *= 0.94
-            self.size = max(0.5, self.size - 0.1)
+            self.size = max(0.5, self.size - 0.11)
         self.life -= 1
 
     def draw(self, surface: pygame.Surface, camera_x: float):
@@ -1000,34 +1268,36 @@ class Particle:
         if sx < -140 or sx > WIDTH + 140 or sy < -120 or sy > HEIGHT + 120:
             return
         ratio = self.life / max(1, self.max_life)
+        r = max(1, int(self.size))
         if self.kind == "smoke":
-            shade = int(clamp(92 + (1.0 - ratio) * 112, 92, 212))
-            pygame.draw.circle(surface, (shade, shade, shade + 6), (sx, sy), max(1, int(self.size)))
+            shade = int(clamp(88 + (1.0 - ratio) * 116, 88, 210))
+            pygame.draw.circle(surface, (shade, shade, shade + 6), (sx, sy), r)
         elif self.kind == "trail":
-            shade = int(clamp(192 + ratio * 58, 192, 250))
-            pygame.draw.circle(surface, (shade, shade, shade), (sx, sy), max(1, int(self.size)))
+            shade = int(clamp(198 + ratio * 54, 198, 252))
+            pygame.draw.circle(surface, (shade, shade, shade), (sx, sy), r)
         elif self.kind == "fire":
-            color = YELLOW if ratio > 0.65 else (ORANGE if ratio > 0.3 else RED)
-            pygame.draw.circle(surface, color, (sx, sy), max(1, int(self.size)))
+            color = WHITE if ratio > 0.82 else (YELLOW if ratio > 0.58 else (ORANGE if ratio > 0.28 else RED))
+            pygame.draw.circle(surface, color, (sx, sy), r)
         elif self.kind == "ring":
-            shade = int(clamp(255 * ratio, 40, 255))
-            pygame.draw.circle(surface, (shade, int(shade * 0.72), int(shade * 0.38)), (sx, sy), int(self.size), 2)
+            shade = int(clamp(255 * ratio, 50, 255))
+            pygame.draw.circle(surface, (shade, int(shade * 0.78), int(shade * 0.36)), (sx, sy), r, 2)
         elif self.kind == "water":
-            col = (224, 246, 255) if ratio > 0.55 else (62, 168, 224)
-            pygame.draw.circle(surface, col, (sx, sy), max(1, int(self.size)))
+            col = (228, 248, 255) if ratio > 0.55 else (54, 168, 228)
+            pygame.draw.circle(surface, col, (sx, sy), r)
         elif self.kind == "snow":
-            col = WHITE if ratio > 0.5 else (196, 222, 242)
-            pygame.draw.circle(surface, col, (sx, sy), max(1, int(self.size)))
+            col = WHITE if ratio > 0.5 else (194, 222, 242)
+            pygame.draw.circle(surface, col, (sx, sy), r)
         elif self.kind == "sand":
-            col = (242, 198, 126) if ratio > 0.5 else (188, 134, 72)
-            pygame.draw.circle(surface, col, (sx, sy), max(1, int(self.size)))
+            col = (244, 200, 126) if ratio > 0.5 else (188, 134, 72)
+            pygame.draw.circle(surface, col, (sx, sy), r)
         elif self.kind == "leaf":
-            col = (68, 146, 72) if ratio > 0.5 else (42, 92, 46)
-            pygame.draw.ellipse(surface, col, (sx, sy, int(self.size * 1.4), max(2, int(self.size * 0.7))))
+            col = (68, 152, 72) if ratio > 0.5 else (40, 92, 44)
+            pygame.draw.ellipse(surface, col, (sx, sy, max(2, int(self.size * 1.4)), max(2, int(self.size * 0.7))))
         elif self.kind == "rubble":
-            pygame.draw.rect(surface, CONCRETE_DARK, (sx, sy, int(self.size), int(self.size)))
+            pygame.draw.rect(surface, CONCRETE_DARK, (sx, sy, r, r))
+            pygame.draw.rect(surface, OUTLINE, (sx, sy, r, r), 1)
         else:
-            pygame.draw.circle(surface, INK, (sx, sy), max(1, int(self.size)))
+            pygame.draw.rect(surface, INK, (sx, sy, r, r))
 
 
 class Projectile:
@@ -1051,7 +1321,7 @@ class Projectile:
         self.prev_x, self.prev_y = self.x, self.y
         self.owner = owner
         self.damage = damage
-        self.kind = kind  # "shell", "bomb", "missile"
+        self.kind = kind
         self.target = target
         self.splash_radius = splash_radius
         self.life = 220 if kind == "missile" else 300
@@ -1093,34 +1363,35 @@ class Projectile:
             return
         if self.kind == "bomb":
             dx, dy = math.cos(self.angle) * 8, math.sin(self.angle) * 8
-            pygame.draw.line(surface, (42, 48, 54), (sx - dx, sy - dy), (sx + dx, sy + dy), 8)
+            pygame.draw.line(surface, OUTLINE, (int(sx - dx), int(sy - dy)), (int(sx + dx), int(sy + dy)), 10)
+            pygame.draw.line(surface, (52, 60, 68), (int(sx - dx), int(sy - dy)), (int(sx + dx), int(sy + dy)), 7)
             pygame.draw.circle(surface, YELLOW if self.owner == "player" else RED, (int(sx + dx), int(sy + dy)), 3)
             pygame.draw.circle(surface, RED if self.owner == "player" else ORANGE, (int(sx - dx), int(sy - dy)), 2)
         elif self.kind == "missile":
             dx, dy = math.cos(self.angle) * 12, math.sin(self.angle) * 12
-            pygame.draw.line(surface, STEEL_LIGHT, (sx - dx, sy - dy), (sx + dx, sy + dy), 5)
-            pygame.draw.circle(surface, YELLOW, (int(sx - dx), int(sy - dy)), 4)
+            pygame.draw.line(surface, OUTLINE, (int(sx - dx), int(sy - dy)), (int(sx + dx), int(sy + dy)), 7)
+            pygame.draw.line(surface, STEEL_LIGHT, (int(sx - dx), int(sy - dy)), (int(sx + dx), int(sy + dy)), 4)
+            pygame.draw.circle(surface, WHITE, (int(sx - dx), int(sy - dy)), 4)
+            pygame.draw.circle(surface, YELLOW, (int(sx - dx), int(sy - dy)), 2)
             pygame.draw.circle(surface, RED, (int(sx + dx), int(sy + dy)), 3)
         else:
             color = ORANGE if self.owner == "player" else RED
             pygame.draw.line(surface, color, (px, py), (sx, sy), 3 if self.owner == "player" else 2)
-            pygame.draw.circle(surface, YELLOW if self.owner == "player" else color, (sx, sy), max(1, self.radius - 1))
+            pygame.draw.circle(surface, WHITE if self.owner == "player" else YELLOW, (sx, sy), max(1, self.radius - 1))
 
 
 # ---------------------------------------------------------------------------
-# New 2.5D Environment & World Objects
+# 2.5D Environment & World Objects
 # ---------------------------------------------------------------------------
 
 class Building:
-    """2.5D extruded city building or industrial factory."""
-
     def __init__(self, x: float, ground_y: float, w: int, h: int, style: str, window_col):
         self.x = float(x)
         self.ground_y = float(ground_y)
         self.w = w
         self.h = h
         self.depth = max(10, int(w * 0.28))
-        self.style = style  # "tower", "brick", "factory"
+        self.style = style
         self.window_col = window_col
         self.max_hp = 85 if style == "factory" else (110 if style == "tower" else 75)
         self.hp = self.max_hp
@@ -1129,13 +1400,13 @@ class Building:
         self.lit_mask: List[bool] = [random.random() < 0.58 for _ in range(120)]
 
         if style == "tower":
-            self.front_col = random.choice([(66, 86, 110), (74, 96, 118), (58, 74, 94)])
+            self.front_col = random.choice([(66, 88, 114), (74, 98, 124), (58, 76, 98)])
         elif style == "brick":
             self.front_col = random.choice([BRICK, (132, 84, 72), (122, 92, 74)])
         else:
-            self.front_col = random.choice([(96, 102, 108), (112, 108, 98)])
-        self.side_col = darken(self.front_col, 0.62)
-        self.roof_col = lighten(self.front_col, 1.18)
+            self.front_col = random.choice([(96, 102, 110), (112, 108, 98)])
+        self.side_col = darken(self.front_col, 0.58)
+        self.roof_col = lighten(self.front_col, 1.24)
 
     @property
     def center_y(self) -> float:
@@ -1148,36 +1419,27 @@ class Building:
         gy = int(self.ground_y)
 
         if self.destroyed:
-            # Collapsed rubble silhouette with dark smoke char
-            pygame.draw.polygon(
-                surface, CONCRETE_DARK,
-                [(sx - 6, gy + 6), (sx + 10, gy - 14), (sx + self.w // 2, gy - 8),
-                 (sx + self.w - 8, gy - 18), (sx + self.w + self.depth + 4, gy + 6)]
-            )
+            pts = [(sx - 6, gy + 6), (sx + 10, gy - 14), (sx + self.w // 2, gy - 8),
+                   (sx + self.w - 8, gy - 18), (sx + self.w + self.depth + 4, gy + 6)]
+            pygame.draw.polygon(surface, CONCRETE_DARK, pts)
             pygame.draw.polygon(surface, INK, [(sx + 6, gy + 4), (sx + self.w // 3, gy - 10), (sx + self.w - 14, gy + 4)])
             return
 
         top_y = gy - self.h
         d = self.depth
-        # 2.5D side face
-        pygame.draw.polygon(
-            surface, self.side_col,
-            [(sx + self.w, top_y), (sx + self.w + d, top_y + d // 2),
-             (sx + self.w + d, gy + 4), (sx + self.w, gy + 4)]
-        )
-        # 2.5D roof cap
-        pygame.draw.polygon(
-            surface, self.roof_col,
-            [(sx, top_y), (sx + d, top_y - d // 3),
-             (sx + self.w + d, top_y + d // 2), (sx + self.w, top_y)]
-        )
-        # Front face
+        side_pts = [(sx + self.w, top_y), (sx + self.w + d, top_y + d // 2),
+                    (sx + self.w + d, gy + 4), (sx + self.w, gy + 4)]
+        roof_pts = [(sx, top_y), (sx + d, top_y - d // 3),
+                    (sx + self.w + d, top_y + d // 2), (sx + self.w, top_y)]
+        pygame.draw.polygon(surface, self.side_col, side_pts)
+        pygame.draw.polygon(surface, self.roof_col, roof_pts)
         pygame.draw.rect(surface, self.front_col, (sx, top_y, self.w, self.h + 4))
-        pygame.draw.rect(surface, darken(self.front_col, 0.45), (sx, top_y, self.w, self.h + 4), 1)
+        # Crisp sunlight edge highlight
+        pygame.draw.line(surface, lighten(self.front_col, 1.32), (sx + 1, top_y + 1), (sx + self.w - 1, top_y + 1), 1)
 
-        # Windows grid
         cols = max(2, (self.w - 12) // 13)
         rows = max(2, (self.h - 18) // 16)
+        unlit_col = darken(self.front_col, 0.48)
         idx = 0
         for r in range(rows):
             wy = top_y + 10 + r * 16
@@ -1189,17 +1451,15 @@ class Building:
                     continue
                 lit = self.lit_mask[idx % len(self.lit_mask)]
                 idx += 1
-                col = self.window_col if lit else darken(self.front_col, 0.52)
-                pygame.draw.rect(surface, col, (wx, wy, 7, 9))
+                pygame.draw.rect(surface, self.window_col if lit else unlit_col, (wx, wy, 7, 9))
 
-        # Roof antenna or chimney
         if self.style == "tower" and self.h > 110:
             pygame.draw.line(surface, STEEL_LIGHT, (sx + self.w // 2, top_y), (sx + self.w // 2, top_y - 24), 2)
             pygame.draw.circle(surface, RED, (sx + self.w // 2, top_y - 25), 3)
         elif self.style == "factory":
             pygame.draw.rect(surface, BRICK_DARK, (sx + 10, top_y - 26, 12, 26))
             pygame.draw.rect(surface, BRICK, (sx + 10, top_y - 26, 7, 26))
-
+    
         if self.hp < self.max_hp:
             bar_w = min(54, self.w)
             ratio = clamp(self.hp / self.max_hp, 0, 1)
@@ -1208,8 +1468,6 @@ class Building:
 
 
 class FuelDepot:
-    """Pressurized red-and-white fuel tank — explodes with huge chain blast!"""
-
     def __init__(self, x: float, ground_y: float):
         self.x = float(x)
         self.ground_y = float(ground_y)
@@ -1228,19 +1486,15 @@ class FuelDepot:
         if sx < -80 or sx > WIDTH + 80 or not self.alive:
             return
         gy = int(self.ground_y)
-        # 2.5D concrete pad
         pygame.draw.rect(surface, CONCRETE_DARK, (sx - 34, gy - 4, 68, 10))
-        # Rounded cylindrical fuel tank with specular highlight
         pygame.draw.rect(surface, RED_DARK, (sx - 24, gy - 42, 48, 38), border_radius=8)
         pygame.draw.rect(surface, RED, (sx - 24, gy - 42, 34, 38), border_radius=8)
         pygame.draw.rect(surface, OFF_WHITE, (sx - 24, gy - 26, 48, 8))
-        pygame.draw.ellipse(surface, (238, 96, 86), (sx - 24, gy - 48, 48, 12))
+        pygame.draw.ellipse(surface, (242, 98, 88), (sx - 24, gy - 48, 48, 12))
         pygame.draw.circle(surface, YELLOW, (sx, gy - 22), 3)
 
 
 class RadarTower:
-    """Tactical rotating radar dish — high-value objective."""
-
     def __init__(self, x: float, ground_y: float):
         self.x = float(x)
         self.ground_y = float(ground_y)
@@ -1262,11 +1516,9 @@ class RadarTower:
         if sx < -80 or sx > WIDTH + 80 or not self.alive:
             return
         gy = int(self.ground_y)
-        # Steel lattice mast
         pygame.draw.polygon(surface, STEEL, [(sx - 16, gy + 4), (sx - 5, gy - 48), (sx + 5, gy - 48), (sx + 16, gy + 4)], 3)
         pygame.draw.line(surface, STEEL_LIGHT, (sx - 12, gy - 12), (sx + 12, gy - 12), 2)
         pygame.draw.line(surface, STEEL_LIGHT, (sx - 8, gy - 28), (sx + 8, gy - 28), 2)
-        # Sweeping 2.5D parabolic dish
         dish_w = max(8, int(abs(math.cos(self.sweep)) * 28))
         pygame.draw.ellipse(surface, OFF_WHITE, (sx - dish_w // 2, gy - 68, dish_w, 22))
         pygame.draw.ellipse(surface, CYAN, (sx - dish_w // 2, gy - 68, dish_w, 22), 2)
@@ -1274,12 +1526,21 @@ class RadarTower:
 
 
 class TrainCar:
-    """Individual rolling car of an armored military supply train."""
+    _beam_right: Optional[pygame.Surface] = None
+    _beam_left: Optional[pygame.Surface] = None
+
+    @classmethod
+    def _ensure_beams(cls):
+        if cls._beam_right is None:
+            b = make_alpha_surface(130, 52)
+            pygame.draw.polygon(b, (255, 240, 175, 58), [(0, 26), (128, 2), (128, 50)])
+            cls._beam_right = b
+            cls._beam_left = pygame.transform.flip(b, True, False).convert_alpha()
 
     def __init__(self, x: float, y: float, kind: str, speed: float, offset_idx: int):
         self.x = float(x)
         self.y = float(y)
-        self.kind = kind  # "loco", "cargo", "fuel", "flatbed"
+        self.kind = kind
         self.speed = speed
         self.offset_idx = offset_idx
         self.max_hp = 90 if kind == "loco" else (45 if kind == "fuel" else 70)
@@ -1287,7 +1548,6 @@ class TrainCar:
         self.alive = True
         self.w = 78 if kind == "loco" else 68
         self.h = 34 if kind == "loco" else 28
-        self.wheel_ang = 0.0
         self.turret_angle = -math.pi / 2
         self.cooldown = random.randint(25, 65)
 
@@ -1304,33 +1564,29 @@ class TrainCar:
         top = gy - self.h - 6
 
         if self.kind == "loco":
-            # Headlight volumetric cone
-            beam = pygame.Surface((130, 52), pygame.SRCALPHA)
-            dir_s = 1 if self.speed >= 0 else -1
-            if dir_s > 0:
-                pygame.draw.polygon(beam, (255, 240, 175, 58), [(0, 26), (128, 2), (128, 50)])
-                surface.blit(beam, (sx + self.w // 2 - 4, top - 2))
+            self._ensure_beams()
+            if self.speed >= 0:
+                surface.blit(self._beam_right, (sx + self.w // 2 - 4, top - 2))
             else:
-                pygame.draw.polygon(beam, (255, 240, 175, 58), [(128, 26), (0, 2), (0, 50)])
-                surface.blit(beam, (sx - self.w // 2 - 124, top - 2))
-            # 2.5D steel locomotive body
+                surface.blit(self._beam_left, (sx - self.w // 2 - 124, top - 2))
             pygame.draw.rect(surface, (42, 54, 68), (left, top, self.w, self.h), border_radius=4)
-            pygame.draw.rect(surface, (68, 86, 108), (left, top, self.w - 10, self.h - 4), border_radius=4)
+            pygame.draw.rect(surface, (70, 90, 114), (left, top, self.w - 10, self.h - 4), border_radius=4)
             pygame.draw.rect(surface, ORANGE, (left + 6, top + 6, self.w - 12, 6))
-            # Cab window
+            pygame.draw.rect(surface, OUTLINE, (left, top, self.w, self.h), 1, border_radius=4)
             cab_x = left + 10 if self.speed >= 0 else left + self.w - 30
             pygame.draw.rect(surface, CYAN, (cab_x, top - 8, 20, 14), border_radius=2)
-            # Smokestack
+            pygame.draw.rect(surface, OUTLINE, (cab_x, top - 8, 20, 14), 1, border_radius=2)
             st_x = left + self.w - 22 if self.speed >= 0 else left + 12
             pygame.draw.rect(surface, INK, (st_x, top - 14, 10, 14))
         elif self.kind == "fuel":
             pygame.draw.rect(surface, STEEL, (left, gy - 14, self.w, 8))
             pygame.draw.rect(surface, RED_DARK, (left + 6, top + 4, self.w - 12, 22), border_radius=10)
             pygame.draw.rect(surface, RED, (left + 6, top + 4, self.w - 20, 16), border_radius=10)
+            pygame.draw.rect(surface, OUTLINE, (left + 6, top + 4, self.w - 12, 22), 1, border_radius=10)
             pygame.draw.line(surface, WHITE, (left + 12, top + 12), (left + self.w - 14, top + 12), 2)
         elif self.kind == "flatbed":
             pygame.draw.rect(surface, OLIVE, (left, gy - 15, self.w, 9))
-            # Mounted AA gun turret on train flatbed car!
+            pygame.draw.rect(surface, OUTLINE, (left, gy - 15, self.w, 9), 1)
             tx, ty = sx, gy - 18
             bx = tx + math.cos(self.turret_angle) * 26
             by = ty + math.sin(self.turret_angle) * 26
@@ -1340,9 +1596,9 @@ class TrainCar:
         else:
             pygame.draw.rect(surface, (86, 62, 54), (left, top, self.w, self.h), border_radius=2)
             pygame.draw.rect(surface, BRICK, (left, top, self.w - 10, self.h - 3), border_radius=2)
-            pygame.draw.line(surface, lighten(BRICK, 1.25), (left, top + 2), (left + self.w - 2, top + 2), 2)
+            pygame.draw.rect(surface, OUTLINE, (left, top, self.w, self.h), 1, border_radius=2)
+            pygame.draw.line(surface, lighten(BRICK, 1.28), (left + 1, top + 2), (left + self.w - 2, top + 2), 2)
 
-        # Wheels
         for wx_off in (-self.w // 2 + 14, 0, self.w // 2 - 14):
             wx = sx + wx_off
             pygame.draw.circle(surface, INK, (wx, gy - 2), 6)
@@ -1355,8 +1611,6 @@ class TrainCar:
 
 
 class Train:
-    """Multi-car animated military train running along a track."""
-
     def __init__(self, start_x: float, speed: float, terrain_fn, min_x: float, max_x: float):
         self.head_x = start_x
         self.speed = speed
@@ -1371,12 +1625,10 @@ class Train:
 
     def update(self, terrain_fn):
         self.head_x += self.speed
-        # Bounce smoothly along the rail corridor
         if self.head_x > self.max_x:
             self.speed = -abs(self.speed)
         elif self.head_x < self.min_x:
             self.speed = abs(self.speed)
-
         spacing = 76
         dir_sign = 1 if self.speed >= 0 else -1
         for car in self.cars:
@@ -1411,8 +1663,6 @@ class Train:
 
 
 class SupplyCrate:
-    """Parachuting green repair crate dropped by friendly utility aircraft."""
-
     def __init__(self, x: float, y: float):
         self.x = float(x)
         self.y = float(y)
@@ -1437,11 +1687,9 @@ class SupplyCrate:
         sx, sy = int(self.x - camera_x), int(self.y)
         if sx < -40 or sx > WIDTH + 40:
             return
-        # Parachute canopy + lines
         pygame.draw.arc(surface, OFF_WHITE, (sx - 16, sy - 30, 32, 22), 0, math.pi, 3)
         pygame.draw.line(surface, OFF_WHITE, (sx - 14, sy - 19), (sx - 6, sy - 6), 1)
         pygame.draw.line(surface, OFF_WHITE, (sx + 14, sy - 19), (sx + 6, sy - 6), 1)
-        # Green medical/repair box
         pygame.draw.rect(surface, GREEN_DARK, (sx - 10, sy - 6, 20, 16), border_radius=2)
         pygame.draw.rect(surface, GREEN, (sx - 9, sy - 5, 18, 14), border_radius=2)
         pygame.draw.line(surface, WHITE, (sx, sy - 2), (sx, sy + 6), 2)
@@ -1449,12 +1697,10 @@ class SupplyCrate:
 
 
 class Warship:
-    """Patrolling 2.5D naval warship for the Sea biome with deck AA turret."""
-
     def __init__(self, x: float, y: float, kind: str, speed: float, min_x: float, max_x: float, difficulty: int = 1):
         self.x = float(x)
         self.y = float(y)
-        self.kind = kind  # "destroyer", "cruiser", "carrier"
+        self.kind = kind
         self.speed = speed
         self.min_x = min_x
         self.max_x = max_x
@@ -1491,17 +1737,14 @@ class Warship:
         elif self.x < self.min_x:
             self.speed = abs(self.speed)
         self.y = terrain_fn(self.x) + math.sin(wave_phase * 1.8 + self.bob_phase) * 3.5
-
         if self.cooldown > 0:
             self.cooldown -= 1
-
         if target:
             px, py = self.x, self.y - self.h - 4
             desired = predict_lead_angle(px, py, target, 11.2, accuracy=0.82)
             if desired > 0.0:
                 desired = -math.pi + 0.14 if target.x < px else -0.14
-            desired = clamp(desired, -math.pi + 0.14, -0.14)
-            self.turret_angle += angle_delta(self.turret_angle, desired) * 0.14
+            self.turret_angle += angle_delta(self.turret_angle, clamp(desired, -math.pi + 0.14, -0.14)) * 0.14
 
     def try_shoot(self, target, difficulty: int = 1) -> Optional[Projectile]:
         if not self.alive or not target or self.cooldown > 0:
@@ -1525,14 +1768,12 @@ class Warship:
         hw = self.w // 2
         dir_s = 1 if self.speed >= 0 else -1
 
-        # White foam stern wake trailing behind the ship
         wake_x = sx - dir_s * (hw + 6)
         for i in range(4):
             wx = wake_x - dir_s * (i * 14)
             ww = 10 + i * 5
-            pygame.draw.ellipse(surface, (218, 242, 255), (wx - ww // 2, gy + 1, ww, 5))
+            pygame.draw.ellipse(surface, (224, 246, 255), (wx - ww // 2, gy + 1, ww, 5))
 
-        # 2.5D naval hull with sloped bow & red waterline stripe
         bow_ext = 20 * dir_s
         hull_pts = [
             (sx - hw, gy + 4),
@@ -1541,35 +1782,28 @@ class Warship:
             (sx - hw + (bow_ext if dir_s < 0 else 0), gy - 16),
         ]
         pygame.draw.polygon(surface, darken(self.hull_col, 0.72), hull_pts)
-        # Upper lit hull bevel
-        pygame.draw.line(surface, lighten(self.hull_col, 1.32), (sx - hw + 6, gy - 15), (sx + hw - 6, gy - 15), 2)
-        # Red naval waterline stripe
+        pygame.draw.line(surface, lighten(self.hull_col, 1.38), (sx - hw + 6, gy - 15), (sx + hw - 6, gy - 15), 2)
         pygame.draw.line(surface, RED_DARK, (sx - hw + 4, gy + 1), (sx + hw - 4, gy + 1), 3)
 
         if self.kind == "carrier":
-            # Flat flight deck + runway stripes + control island
             pygame.draw.rect(surface, (46, 54, 64), (sx - hw - 10, gy - 26, self.w + 20, 12), border_radius=2)
             for rx in range(sx - hw + 8, sx + hw - 8, 22):
                 pygame.draw.line(surface, YELLOW, (rx, gy - 20), (rx + 12, gy - 20), 2)
-            # Island tower
             ix = sx - 12 if dir_s > 0 else sx + 12
             pygame.draw.rect(surface, self.hull_col, (ix - 18, gy - 54, 36, 28), border_radius=2)
             pygame.draw.rect(surface, CYAN, (ix - 12, gy - 48, 24, 6))
             pygame.draw.line(surface, STEEL_LIGHT, (ix, gy - 54), (ix, gy - 70), 2)
             pygame.draw.circle(surface, RED, (ix, gy - 71), 2)
         else:
-            # Bridge superstructure
             bw = 44 if self.kind == "cruiser" else 34
             bh = 24 if self.kind == "cruiser" else 18
             pygame.draw.rect(surface, self.hull_col, (sx - bw // 2, gy - 16 - bh, bw, bh), border_radius=2)
             pygame.draw.rect(surface, CYAN, (sx - bw // 2 + 6, gy - 16 - bh + 4, bw - 12, 5))
-            # Smokestack & radar mast
             st_x = sx - dir_s * (bw // 2 + 8)
             pygame.draw.rect(surface, darken(self.hull_col, 0.55), (st_x - 6, gy - 16 - bh - 10, 12, bh + 10))
             pygame.draw.line(surface, STEEL_LIGHT, (sx + dir_s * 6, gy - 16 - bh), (sx + dir_s * 6, gy - 16 - bh - 20), 2)
             pygame.draw.circle(surface, YELLOW if int(wave_phase * 3) % 2 == 0 else RED, (sx + dir_s * 6, gy - 16 - bh - 21), 2)
 
-        # Deck AA gun turret + rotating barrel
         tx, ty = sx, gy - self.h
         bx = tx + math.cos(self.turret_angle) * 28
         by = ty + math.sin(self.turret_angle) * 28
@@ -1585,8 +1819,6 @@ class Warship:
 
 
 class Truck:
-    """Armored military AA gun-truck patrolling land biomes."""
-
     def __init__(self, x: float, y: float, speed: float, min_x: float, max_x: float, difficulty: int = 1, icy: bool = False):
         self.x = float(x)
         self.y = float(y)
@@ -1641,18 +1873,15 @@ class Truck:
             return
         gy = int(self.y)
         dir_s = 1 if self.speed >= 0 else -1
-        # Flatbed cargo + armored cab (arctic white/ice blue when icy=True)
         body_c = (214, 228, 240) if self.icy else OLIVE
         cab_c = (238, 246, 252) if self.icy else OLIVE_LIGHT
         pygame.draw.rect(surface, body_c, (sx - 26, gy - 19, 52, 13), border_radius=2)
         cab_x = sx + 8 if dir_s > 0 else sx - 26
         pygame.draw.rect(surface, cab_c, (cab_x, gy - 26, 18, 12), border_radius=2)
         pygame.draw.rect(surface, CYAN, (cab_x + (8 if dir_s > 0 else 2), gy - 24, 8, 6))
-        # Wheels
         for wx_off in (-16, 14):
             pygame.draw.circle(surface, INK, (sx + wx_off, gy - 3), 6)
             pygame.draw.circle(surface, STEEL_LIGHT, (sx + wx_off, gy - 3), 2)
-        # Roof AA gun turret
         tx, ty = sx - (6 if dir_s > 0 else -6), gy - 22
         bx = tx + math.cos(self.turret_angle) * 22
         by = ty + math.sin(self.turret_angle) * 22
@@ -1666,6 +1895,21 @@ class Truck:
 # ---------------------------------------------------------------------------
 
 class Plane:
+    _shadow_cache: Dict[int, pygame.Surface] = {}
+
+    @classmethod
+    def _get_shadow(cls, scale_bucket: int) -> pygame.Surface:
+        s = cls._shadow_cache.get(scale_bucket)
+        if s is None:
+            sc = scale_bucket / 20.0
+            sw = max(8, int(70 * sc))
+            sh = max(4, int(12 * sc))
+            alpha = int(clamp(128 * sc, 24, 128))
+            s = make_alpha_surface(sw, sh)
+            pygame.draw.ellipse(s, (8, 12, 16, alpha), (0, 0, sw, sh))
+            cls._shadow_cache[scale_bucket] = s
+        return s
+
     def __init__(
         self,
         x: float,
@@ -1802,12 +2046,10 @@ class Plane:
                 self.vy += (vert_push - self.vy) * 0.06
                 self.angle = math.atan2(self.vy, self.vx)
             elif getattr(self, "chase_target", None) and not self.ally:
-                # Smart NPC dogfight chasing & interception!
                 ch = self.chase_target
                 dx = ch.x - self.x
                 dy = ch.y - self.y
                 desired = math.atan2(dy, dx)
-                # Keep safe pull-up altitude above hills
                 if self.y > 320:
                     desired = -0.35 if dx >= 0 else -math.pi + 0.35
                 self.angle += angle_delta(self.angle, desired) * 0.045
@@ -1868,25 +2110,21 @@ class Plane:
             return
         alt = max(10.0, ground_y - self.y)
         scale = clamp(1.0 - alt / 520.0, 0.30, 0.95)
-        sw = int(68 * scale)
-        sh = int(12 * scale)
-        alpha = int(120 * scale)
-        shad = pygame.Surface((sw, sh), pygame.SRCALPHA)
-        pygame.draw.ellipse(shad, (8, 12, 16, alpha), (0, 0, sw, sh))
-        surface.blit(shad, (sx - sw // 2, int(ground_y - sh // 2 + 2)))
+        bucket = max(6, min(19, int(round(scale * 20))))
+        shad = self._get_shadow(bucket)
+        surface.blit(shad, (sx - shad.get_width() // 2, int(ground_y - shad.get_height() // 2 + 2)))
 
     def draw(self, surface: pygame.Surface, camera_x: float):
         sx, sy = int(self.x - camera_x), int(self.y)
         if sx < -120 or sx > WIDTH + 120:
             return
-        sprite = self.image
-        if math.cos(self.angle) < 0:
-            sprite = pygame.transform.flip(sprite, False, True)
-        rotated = pygame.transform.rotozoom(sprite, -math.degrees(self.angle), 1.0)
+        flip_y = math.cos(self.angle) < 0
+        rotated = get_rotated_sprite(self.image, self.angle, flip_y=flip_y, step_deg=2)
         rect = rotated.get_rect(center=(sx, sy))
         surface.blit(rotated, rect)
         if self.ally:
             pygame.draw.polygon(surface, GREEN, [(sx, sy - 24), (sx - 6, sy - 32), (sx + 6, sy - 32)])
+            pygame.draw.polygon(surface, OUTLINE, [(sx, sy - 24), (sx - 6, sy - 32), (sx + 6, sy - 32)], 1)
         elif not self.player and self.hp < self.max_hp:
             bar_w = 44
             ratio = clamp(self.hp / self.max_hp, 0, 1)
@@ -1922,7 +2160,6 @@ class Turret:
             self.cooldown -= 1
         if self.recoil > 0:
             self.recoil = max(0.0, self.recoil - 0.9)
-
         px, py = self.pivot
         if self.player and mouse_world:
             desired = math.atan2(mouse_world[1] - py, mouse_world[0] - px)
@@ -1953,16 +2190,12 @@ class Turret:
         if sx < -90 or sx > WIDTH + 90:
             return
         px, py = sx, int(self.y - 22)
-
-        deg = -math.degrees(self.angle)
-        rotated = pygame.transform.rotozoom(self.barrel_image, deg, 1.0)
+        rotated = get_rotated_sprite(self.barrel_image, self.angle, flip_y=False, step_deg=2)
         recoil_vec = pygame.math.Vector2(self.pivot_offset.x - self.recoil, 0).rotate(math.degrees(self.angle))
         barrel_rect = rotated.get_rect(center=(px + recoil_vec.x, py + recoil_vec.y))
         surface.blit(rotated, barrel_rect)
-
         base_rect = self.base_image.get_rect(midbottom=(sx, int(self.y + 4)))
         surface.blit(self.base_image, base_rect)
-
         if not self.player and self.hp < self.max_hp:
             bar_w = 46
             ratio = clamp(self.hp / self.max_hp, 0, 1)
@@ -1979,53 +2212,43 @@ class Game:
         pygame.init()
         pygame.display.set_caption("Silhouette War: Air & AA  —  2.5D Tactical Edition")
         self.sfx = SoundBank()
-        self.screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.RESIZABLE)
-        self.canvas = pygame.Surface((WIDTH, HEIGHT))
+
+        # Resolution & sharp scaling settings
+        self.resolution_idx = DEFAULT_RESOLUTION_IDX
+        self.aa_idx = DEFAULT_AA_IDX  # index into AA_LEVELS [1, 2, 4, 8]
+        self.scale_filter = "SMOOTH"  # "SMOOTH" reduces edging on resized/scaled displays
+        Art.aa_level = AA_LEVELS[self.aa_idx]
+        self.fullscreen = False
+        self.screen = pygame.display.set_mode(RESOLUTIONS[self.resolution_idx], pygame.RESIZABLE)
+        self.canvas = pygame.Surface((WIDTH, HEIGHT)).convert()
         self.clock = pygame.time.Clock()
-        self.font = pygame.font.SysFont("consolas", 22)
+
+        self.font = pygame.font.SysFont("consolas", 22, bold=False)
         self.med = pygame.font.SysFont("consolas", 18, bold=True)
-        self.small = pygame.font.SysFont("consolas", 15)
+        self.small = pygame.font.SysFont("consolas", 15, bold=True)
         self.big = pygame.font.SysFont("consolas", 52, bold=True)
 
-        # Colored 2.5D sprites for every aircraft & turret
-        self.plane_sprites = {
-            spec["id"]: Art.plane(spec["id"], spec["body"], spec["wing"], spec["accent"], is_enemy=False)
-            for spec in PLANE_SPECS
-        }
-        self.ally_sprite = Art.plane("sparrow", (46, 108, 78), (74, 168, 114), YELLOW, is_enemy=False)
-        self.ally_supply_sprite = Art.plane("valkyrie", (56, 102, 118), (88, 162, 178), GREEN, is_enemy=False)
-        self.enemy_sprites = {
-            "scout": Art.plane("raptor", (64, 72, 78), (94, 48, 52), RED, is_enemy=True),
-            "fighter": Art.plane("sparrow", (72, 54, 46), (112, 62, 52), ORANGE, is_enemy=True),
-            "bomber": Art.plane("valkyrie", (58, 36, 40), (96, 48, 54), RED, is_enemy=True),
-            "boss": Art._supersample((148, 52), lambda surf, ss: (
-                pygame.draw.polygon(surf, (46, 22, 28), [(4*ss, 26*ss), (38*ss, 14*ss), (110*ss, 14*ss), (144*ss, 26*ss), (118*ss, 38*ss), (34*ss, 38*ss)]),
-                pygame.draw.polygon(surf, (88, 32, 38), [(24*ss, 14*ss), (110*ss, 14*ss), (132*ss, 22*ss), (20*ss, 22*ss)]),
-                pygame.draw.polygon(surf, (255, 86, 62), [(92*ss, 16*ss), (118*ss, 18*ss), (124*ss, 24*ss), (86*ss, 24*ss)]),
-                pygame.draw.polygon(surf, (42, 20, 24), [(4*ss, 24*ss), (34*ss, 18*ss), (16*ss, 2*ss), (4*ss, 4*ss)]),
-                pygame.draw.polygon(surf, (108, 38, 42), [(44*ss, 26*ss), (98*ss, 26*ss), (74*ss, 48*ss), (54*ss, 48*ss)]),
-                pygame.draw.circle(surf, YELLOW, (8*ss, 26*ss), 5*ss),
-                pygame.draw.circle(surf, ORANGE, (8*ss, 26*ss), 3*ss),
-            )),
-        }
-        self.player_turret_base = Art.turret_base(is_player=True)
-        self.player_barrel = Art.barrel(is_player=True)
-        # Arctic white turret sprite for Snowy Mountain AA biome
-        def _snow_base(surf, ss):
-            pygame.draw.polygon(surf, (176, 194, 212), [(48*ss, 29*ss), (66*ss, 29*ss), (72*ss, 48*ss), (48*ss, 48*ss)])
-            pygame.draw.polygon(surf, (232, 240, 248), [(6*ss, 48*ss), (14*ss, 29*ss), (52*ss, 29*ss), (58*ss, 48*ss)])
-            pygame.draw.line(surf, WHITE, (14*ss, 29*ss), (52*ss, 29*ss), 2*ss)
-            pygame.draw.circle(surf, (192, 206, 220), (38*ss, 27*ss), 19*ss)
-            pygame.draw.circle(surf, (242, 246, 252), (35*ss, 25*ss), 18*ss)
-            pygame.draw.circle(surf, CYAN, (35*ss, 19*ss), 3*ss)
-        def _snow_barrel(surf, ss):
-            pygame.draw.rect(surf, (226, 236, 246), (0, 2*ss, 48*ss, 6*ss), border_radius=2*ss)
-            pygame.draw.rect(surf, (118, 168, 212), (46*ss, 1*ss, 12*ss, 8*ss), border_radius=ss)
-            pygame.draw.circle(surf, WHITE, (4*ss, 5*ss), 3*ss)
-        self.snow_turret_base = Art._supersample((76, 50), _snow_base)
-        self.snow_barrel = Art._supersample((60, 10), _snow_barrel)
-        self.enemy_turret_base = Art.turret_base(is_player=False)
-        self.enemy_barrel = Art.barrel(is_player=False)
+        # Caches for ultra-fast rendering
+        self._text_cache: Dict[Tuple[int, str, Tuple[int, int, int]], pygame.Surface] = {}
+        self._grad_cache: Dict[Tuple[Tuple[int, int, int], Tuple[int, int, int]], pygame.Surface] = {}
+        self._panel_cache: Dict[Tuple[int, int, Tuple[int, int, int, int]], pygame.Surface] = {}
+        self._mist_cache: Dict[Tuple[int, int, int], pygame.Surface] = {}
+        self._grade_cache: Dict[str, pygame.Surface] = {}
+        self._extract_beam = make_alpha_surface(78, HEIGHT)
+        self._extract_beam.fill((74, 206, 124, 44))
+        self._overlay_shade = make_alpha_surface(WIDTH, HEIGHT)
+        self._overlay_shade.fill((6, 10, 14, 186))
+        self._pause_shade = make_alpha_surface(WIDTH, HEIGHT)
+        self._pause_shade.fill((6, 10, 14, 172))
+        self._searchlight_surf = make_alpha_surface(WIDTH, HEIGHT)
+        self._lighthouse_surf = make_alpha_surface(WIDTH, HEIGHT)
+
+        self._cloud_cache: Dict[Tuple[int, Tuple[int, int, int]], pygame.Surface] = {}
+        self._sun_cache: Dict[Tuple[str, bool, Tuple[int, int, int]], pygame.Surface] = {}
+        self._tree_cache: Dict[Tuple[str, Tuple[int, int, int], Tuple[int, int, int]], pygame.Surface] = {}
+        self._glow_fire = Art.make_glow(28, (255, 168, 64))
+        self._glow_white = Art.make_glow(16, (255, 248, 214))
+        self.rebuild_art_assets()
 
         # Meta / progression state
         self.credits = 250
@@ -2041,7 +2264,7 @@ class Game:
         self.upgrades = {"armor": 0, "cannon": 0, "bombs": 0, "missiles": 0}
         self.max_upgrade_level = 5
 
-        # Full settings & customizable keybindings
+        # Settings & customizable keybindings
         self.default_keybinds = {
             "thrust": pygame.K_w,
             "dive": pygame.K_s,
@@ -2065,14 +2288,12 @@ class Game:
         self.sfx_enabled = True
         self.graphics_mode = "HIGH"  # "NORMAL", "HIGH", "HDR"
         self.vignette_surf = self.make_vignette()
-        self.bloom_cache: Dict[Tuple[int, Tuple[int, int, int]], pygame.Surface] = {}
 
         self.state = "LOGO"
         self.logo_timer = 0
         self.toast_msg = ""
         self.toast_timer = 0
         self.last_mode = "PILOT"
-        self.fullscreen = False
         self.difficulty = 1
         self.level = 1
         self.wave = 1
@@ -2114,49 +2335,225 @@ class Game:
         self.bg_skyline: List[Tuple[int, int, int]] = []
         self.trees: List[Tuple[int, int, int]] = []
         self.clouds: List[Tuple[float, float, float, float]] = []
-        self.rain_drops: List[List[float]] = [[random.uniform(0, WIDTH), random.uniform(0, HEIGHT), random.uniform(12, 20)] for _ in range(95)]
+        self.rain_drops: List[List[float]] = [[random.uniform(0, WIDTH), random.uniform(0, HEIGHT), random.uniform(12, 20)] for _ in range(90)]
         self.stars: List[Tuple[int, int, int]] = [(random.randint(0, WIDTH), random.randint(0, HEIGHT // 2), random.choice([1, 1, 2])) for _ in range(70)]
         self.birds: List[List[float]] = [[random.uniform(0, WIDTH), random.uniform(60, 230), random.uniform(0.6, 1.3), random.uniform(0, 6.28)] for _ in range(9)]
-        self.snow_flakes: List[List[float]] = [[random.uniform(0, WIDTH), random.uniform(0, HEIGHT), random.uniform(1.0, 2.6), random.uniform(0.4, 1.4)] for _ in range(65)]
-        self.sand_wisps: List[List[float]] = [[random.uniform(0, WIDTH), random.uniform(HEIGHT - 280, HEIGHT - 110), random.uniform(28, 76), random.uniform(1.8, 3.8)] for _ in range(28)]
+        self.snow_flakes: List[List[float]] = [[random.uniform(0, WIDTH), random.uniform(0, HEIGHT), random.uniform(1.0, 2.6), random.uniform(0.4, 1.4)] for _ in range(60)]
+        self.sand_wisps: List[List[float]] = [[random.uniform(0, WIDTH), random.uniform(HEIGHT - 280, HEIGHT - 110), random.uniform(28, 76), random.uniform(1.8, 3.8)] for _ in range(26)]
         self.bg_ships: List[List[float]] = [[random.uniform(80, WIDTH - 80), random.choice([-0.28, 0.28]), random.uniform(22, 42)] for _ in range(3)]
         self.bg_blimp_x = WIDTH * 0.25
         self.searchlight_ang = 0.0
 
         self.current_theme = LEVEL_SPECS[0]
-        self.background = self.make_gradient(self.current_theme["sky_top"], self.current_theme["sky_bottom"])
+        self.background = self.get_gradient(self.current_theme["sky_top"], self.current_theme["sky_bottom"])
         self.make_world(LEVEL_SPECS[0])
         self.load_game()
         self.running = True
 
-    def make_gradient(self, top, bottom) -> pygame.Surface:
-        surf = pygame.Surface((WIDTH, HEIGHT))
-        for y in range(HEIGHT):
-            t = y / HEIGHT
-            color = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
-            pygame.draw.line(surf, color, (0, y), (WIDTH, y))
+    # -----------------------------------------------------------------------
+    # Caching Helpers
+    # -----------------------------------------------------------------------
+
+    def get_gradient(self, top: Tuple[int, int, int], bottom: Tuple[int, int, int]) -> pygame.Surface:
+        key = (top, bottom)
+        surf = self._grad_cache.get(key)
+        if surf is None:
+            surf = pygame.Surface((WIDTH, HEIGHT)).convert()
+            for y in range(HEIGHT):
+                t = y / HEIGHT
+                color = (
+                    int(top[0] + (bottom[0] - top[0]) * t),
+                    int(top[1] + (bottom[1] - top[1]) * t),
+                    int(top[2] + (bottom[2] - top[2]) * t),
+                )
+                pygame.draw.line(surf, color, (0, y), (WIDTH, y))
+            self._grad_cache[key] = surf
         return surf
+
+    def get_panel(self, w: int, h: int, color: Tuple[int, int, int, int] = PANEL_BG) -> pygame.Surface:
+        key = (w, h, color)
+        surf = self._panel_cache.get(key)
+        if surf is None:
+            surf = make_alpha_surface(w, h)
+            surf.fill(color)
+            self._panel_cache[key] = surf
+        return surf
+
+    def get_mist(self, sb: Tuple[int, int, int]) -> pygame.Surface:
+        surf = self._mist_cache.get(sb)
+        if surf is None:
+            surf = make_alpha_surface(WIDTH, 130)
+            for my in range(130):
+                ma = int(84 * (1.0 - my / 130.0))
+                pygame.draw.line(surf, (sb[0], sb[1], sb[2], ma), (0, my), (WIDTH, my))
+            self._mist_cache[sb] = surf
+        return surf
+
+    def get_grade(self, key: str, rgba: Tuple[int, int, int, int]) -> pygame.Surface:
+        surf = self._grade_cache.get(key)
+        if surf is None:
+            surf = make_alpha_surface(WIDTH, HEIGHT)
+            surf.fill(rgba)
+            self._grade_cache[key] = surf
+        return surf
+
+    def render_text_cached(self, text: str, font: pygame.font.Font, color: Tuple[int, int, int]) -> pygame.Surface:
+        key = (id(font), text, color)
+        img = self._text_cache.get(key)
+        if img is None:
+            if len(self._text_cache) > 600:
+                self._text_cache.clear()
+            img = font.render(text, True, color).convert_alpha()
+            self._text_cache[key] = img
+        return img
+
+    def draw_text(self, text: str, font: pygame.font.Font, color, center: Tuple[int, int], shadow: bool = False):
+        if shadow:
+            sh = self.render_text_cached(text, font, (8, 12, 18))
+            r = sh.get_rect(center=(center[0] + 2, center[1] + 2))
+            self.canvas.blit(sh, r)
+        img = self.render_text_cached(text, font, color)
+        self.canvas.blit(img, img.get_rect(center=center))
+
+    def rebuild_art_assets(self):
+        Art.aa_level = AA_LEVELS[self.aa_idx]
+        _ROT_CACHE.clear()
+        self._cloud_cache.clear()
+        self._sun_cache.clear()
+        self._tree_cache.clear()
+        Plane._shadow_cache.clear()
+        self._glow_fire = Art.make_glow(28, (255, 168, 64))
+        self._glow_white = Art.make_glow(16, (255, 248, 214))
+
+        self.plane_sprites = {
+            spec["id"]: Art.plane(spec["id"], spec["body"], spec["wing"], spec["accent"], is_enemy=False)
+            for spec in PLANE_SPECS
+        }
+        self.shop_plane_sprites = {
+            pid: progressive_downscale(
+                spr, (int(spr.get_width() * 1.18), int(spr.get_height() * 1.18))
+            )
+            for pid, spr in self.plane_sprites.items()
+        }
+        self.ally_sprite = Art.plane("sparrow", (46, 112, 80), (72, 174, 118), YELLOW, is_enemy=False)
+        self.ally_supply_sprite = Art.plane("valkyrie", (56, 108, 124), (88, 168, 186), GREEN, is_enemy=False)
+        self.enemy_sprites = {
+            "scout": Art.plane("raptor", (64, 72, 80), (98, 48, 52), RED, is_enemy=True),
+            "fighter": Art.plane("sparrow", (74, 54, 46), (118, 62, 52), ORANGE, is_enemy=True),
+            "bomber": Art.plane("valkyrie", (60, 36, 40), (102, 48, 54), RED, is_enemy=True),
+            "boss": Art.boss_plane(),
+        }
+        self.player_turret_base = Art.turret_base(is_player=True)
+        self.player_barrel = Art.barrel(is_player=True)
+        self.snow_turret_base = Art.turret_base(is_player=True, snow=True)
+        self.snow_barrel = Art.barrel(is_player=True, snow=True)
+        self.enemy_turret_base = Art.turret_base(is_player=False)
+        self.enemy_barrel = Art.barrel(is_player=False)
+
+        # Refresh active entity sprite references if a match is running
+        if hasattr(self, "player") and self.player is not None:
+            if isinstance(self.player, Plane):
+                self.player.image = self.plane_sprites[self.equipped_plane_id]
+            elif isinstance(self.player, Turret):
+                is_snow = (self.aa_biome_id == "snow")
+                self.player.base_image = self.snow_turret_base if is_snow else self.player_turret_base
+                self.player.barrel_image = self.snow_barrel if is_snow else self.player_barrel
+        if hasattr(self, "enemies"):
+            for e in self.enemies:
+                if isinstance(e, Plane):
+                    e.image = self.enemy_sprites.get(e.enemy_type, e.image)
+                elif isinstance(e, Turret):
+                    e.base_image = self.enemy_turret_base
+                    e.barrel_image = self.enemy_barrel
+
+    def set_aa_level(self, new_idx: int, toast: bool = True):
+        self.aa_idx = int(clamp(new_idx, 0, len(AA_LEVELS) - 1))
+        lvl = AA_LEVELS[self.aa_idx]
+        self.rebuild_art_assets()
+        if toast:
+            self.show_toast(f"ANTI-ALIASING: {AA_LABELS[lvl]}", duration=90)
+            self.sfx.play("click", self.sfx_enabled)
+
+    def get_cloud_sprite(self, width: float, color: Tuple[int, int, int]) -> pygame.Surface:
+        qw = max(60, int(round(width / 16.0) * 16))
+        key = (qw, color)
+        s = self._cloud_cache.get(key)
+        if s is None:
+            s = Art.make_cloud(qw, color)
+            self._cloud_cache[key] = s
+        return s
+
+    def get_sun_sprite(self, btype: str, is_night: bool, sky_top: Tuple[int, int, int]) -> pygame.Surface:
+        key = (btype, is_night, sky_top)
+        s = self._sun_cache.get(key)
+        if s is None:
+            s = Art.make_sun_disc(btype, is_night, sky_top)
+            self._sun_cache[key] = s
+        return s
+
+    def get_tree_sprite(self, btype: str, tree_col, tree_hi) -> pygame.Surface:
+        key = (btype, tree_col, tree_hi)
+        s = self._tree_cache.get(key)
+        if s is None:
+            s = Art.make_tree(btype, tree_col, tree_hi)
+            self._tree_cache[key] = s
+        return s
 
     def make_vignette(self) -> pygame.Surface:
-        """Pre-rendered crisp, subtle film-corner vignette (keeps sky clean & sharp)."""
-        surf = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-        for i in range(10):
-            alpha = int((i ** 1.6) * 2.4)
-            pad = (9 - i) * 34
+        surf = make_alpha_surface(WIDTH, HEIGHT)
+        for i in range(8):
+            alpha = int((i ** 1.55) * 2.2)
+            pad = (7 - i) * 38
             rect = pygame.Rect(-pad, -pad, WIDTH + pad * 2, HEIGHT + pad * 2)
-            pygame.draw.rect(surf, (6, 10, 18, alpha), rect, width=28, border_radius=160)
+            pygame.draw.rect(surf, (6, 10, 18, alpha), rect, width=26, border_radius=150)
         return surf
 
-    def get_bloom(self, radius: int, color: Tuple[int, int, int]) -> pygame.Surface:
-        key = (radius, color)
-        if key not in self.bloom_cache:
-            s = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
-            for r in range(radius, 0, -max(2, radius // 6)):
-                ratio = 1.0 - (r / radius)
-                a = int(68 * (ratio ** 1.4))
-                pygame.draw.circle(s, (color[0], color[1], color[2], a), (radius, radius), r)
-            self.bloom_cache[key] = s
-        return self.bloom_cache[key]
+    # -----------------------------------------------------------------------
+    # Resolution Management
+    # -----------------------------------------------------------------------
+
+    def apply_resolution(self, new_idx: int, toast: bool = True):
+        self.resolution_idx = int(clamp(new_idx, 0, len(RESOLUTIONS) - 1))
+        w, h = RESOLUTIONS[self.resolution_idx]
+        if self.fullscreen:
+            self.screen = pygame.display.set_mode((w, h), pygame.FULLSCREEN)
+        else:
+            self.screen = pygame.display.set_mode((w, h), pygame.RESIZABLE)
+        if toast:
+            self.show_toast(f"RESOLUTION: {w} x {h}", duration=90)
+            self.sfx.play("click", self.sfx_enabled)
+
+    def change_resolution(self, delta: int):
+        new_idx = (self.resolution_idx + delta) % len(RESOLUTIONS)
+        self.apply_resolution(new_idx, toast=True)
+
+    def toggle_fullscreen(self):
+        self.fullscreen = not self.fullscreen
+        w, h = RESOLUTIONS[self.resolution_idx]
+        if self.fullscreen:
+            self.screen = pygame.display.set_mode((w, h), pygame.FULLSCREEN)
+        else:
+            self.screen = pygame.display.set_mode((w, h), pygame.RESIZABLE)
+
+    def _present_rect(self) -> pygame.Rect:
+        """Compute aspect-ratio-locked sharp display rectangle inside current window."""
+        sw, sh = self.screen.get_width(), self.screen.get_height()
+        if sw == WIDTH and sh == HEIGHT:
+            return pygame.Rect(0, 0, WIDTH, HEIGHT)
+        scale = min(sw / WIDTH, sh / HEIGHT)
+        dw = max(1, int(round(WIDTH * scale)))
+        dh = max(1, int(round(HEIGHT * scale)))
+        return pygame.Rect((sw - dw) // 2, (sh - dh) // 2, dw, dh)
+
+    def window_to_canvas(self, pos: Tuple[int, int]) -> Tuple[float, float]:
+        rect = self._present_rect()
+        vx = (pos[0] - rect.x) * WIDTH / max(1, rect.w)
+        vy = (pos[1] - rect.y) * HEIGHT / max(1, rect.h)
+        return (clamp(vx, 0, WIDTH), clamp(vy, 0, HEIGHT))
+
+    # -----------------------------------------------------------------------
+    # World Generation
+    # -----------------------------------------------------------------------
 
     def make_world(self, spec: Dict):
         random.seed(spec.get("seed", 42))
@@ -2183,13 +2580,10 @@ class Game:
             if x < 360 or x > self.world_width - 380:
                 y = int(y + (GROUND_BASE - y) * 0.22)
             elif btype == "sea":
-                # Open ocean waterline with occasional low island shelves
                 y = int(GROUND_BASE + 16 + math.sin(x * 0.015) * 8)
             elif btype == "desert":
-                # Rolling sweeping sand dunes
                 y = int(clamp(GROUND_BASE + math.sin(x * 0.0042) * 34 + math.sin(x * 0.011) * 12, HEIGHT - 205, HEIGHT - 102))
             elif btype == "mountain":
-                # Dramatic tall mountain peaks & deep valleys
                 y = int(clamp(GROUND_BASE + math.sin(x * 0.0038) * 58 + random.randint(-roughness, roughness), HEIGHT - 285, HEIGHT - 96))
             else:
                 y = int(clamp(y + random.randint(-roughness, roughness), HEIGHT - 220, HEIGHT - 98))
@@ -2207,7 +2601,6 @@ class Game:
             my = int(clamp(my + random.randint(-14, 14), HEIGHT - 275, HEIGHT - 140))
             self.mid_ridge.append((x, my))
 
-        # Background distant city skyline silhouettes
         sx = 0
         while sx < self.world_width * 0.55 + WIDTH:
             bw = random.randint(28, 72)
@@ -2215,17 +2608,16 @@ class Game:
             self.bg_skyline.append((sx, bw, bh))
             sx += bw + random.randint(4, 18)
 
-        for _ in range(18):
+        for _ in range(16):
             self.clouds.append((
                 random.uniform(0, WIDTH),
                 random.uniform(40, 215),
-                random.uniform(65, 165),
+                random.uniform(68, 165),
                 random.uniform(0.12, 0.36),
             ))
 
     def populate_level_objects(self, spec: Dict):
         btype = spec.get("biome_type", "town")
-        # City buildings clustered into urban districts (skip skyscrapers on open sea)
         bx = 520 if btype not in ("sea", "forest") else self.world_width
         while bx < self.world_width - 540:
             if random.random() < spec["city_density"]:
@@ -2238,17 +2630,14 @@ class Game:
             else:
                 bx += random.randint(150, 280)
 
-        # Fuel depots
-        for i in range(spec["fuel_depots"]):
+        for _ in range(spec["fuel_depots"]):
             fx = random.uniform(760, self.world_width - 620)
             self.fuel_depots.append(FuelDepot(fx, self.terrain_y_at(fx)))
 
-        # Radar towers
-        for i in range(spec["radars"]):
+        for _ in range(spec["radars"]):
             rx = random.uniform(900, self.world_width - 650)
             self.radars.append(RadarTower(rx, self.terrain_y_at(rx)))
 
-        # Animated military supply trains (land biomes only)
         for t in range(0 if btype == "sea" else spec["trains"]):
             min_x = 650 + t * (self.world_width * 0.42)
             max_x = min(self.world_width - 560, min_x + 2600)
@@ -2257,7 +2646,6 @@ class Game:
                 spd = random.choice([-1.9, 1.9]) * (1.0 + 0.1 * self.level)
                 self.trains.append(Train(start, spd, self.terrain_y_at, min_x, max_x))
 
-        # Naval warship fleet for the Sea biome
         if btype == "sea":
             ship_count = min(6, 2 + self.level // 6)
             usable = self.world_width - 1400
@@ -2275,9 +2663,8 @@ class Game:
                 spd = random.choice([-0.85, 0.85]) * (0.75 if skind == "carrier" else 1.0)
                 self.warships.append(Warship(sx, self.terrain_y_at(sx), skind, spd, s_min, s_max, difficulty=self.difficulty))
         else:
-            # Patrol AA gun-trucks on roads/hills
             truck_count = min(6, 2 + self.level // 7)
-            for tk in range(truck_count):
+            for _ in range(truck_count):
                 tx = random.uniform(750, self.world_width - 560)
                 t_min = max(480, tx - 380)
                 t_max = min(self.world_width - 420, tx + 380)
@@ -2364,10 +2751,10 @@ class Game:
         self.spawn_timer = 40
 
         if mode == "PILOT":
-            self.selected_level_idx = clamp(self.level - 1, 0, len(LEVEL_SPECS) - 1)
+            self.selected_level_idx = int(clamp(self.level - 1, 0, len(LEVEL_SPECS) - 1))
             spec = LEVEL_SPECS[self.selected_level_idx]
             self.current_theme = spec
-            self.background = self.make_gradient(spec["sky_top"], spec["sky_bottom"])
+            self.background = self.get_gradient(spec["sky_top"], spec["sky_bottom"])
             self.make_world(spec)
             self.populate_level_objects(spec)
 
@@ -2402,7 +2789,6 @@ class Game:
             if self.level % 5 == 0:
                 self.spawn_boss(near_x=self.world_width * 0.65)
         elif mode == "STRIKE":
-            # 3rd Mode: Planes vs Planes dogfight + Ground target bombing (no AA guns)
             spec = dict(LEVEL_SPECS[(self.wave - 1) % len(LEVEL_SPECS)])
             spec["length"] = 5600
             spec["city_density"] = 0.72
@@ -2410,7 +2796,7 @@ class Game:
             spec["radars"] = 3
             spec["trains"] = 1
             self.current_theme = spec
-            self.background = self.make_gradient(spec["sky_top"], spec["sky_bottom"])
+            self.background = self.get_gradient(spec["sky_top"], spec["sky_bottom"])
             self.make_world(spec)
             self.populate_level_objects(spec)
 
@@ -2426,13 +2812,11 @@ class Game:
                 upgrades=self.upgrades,
             )
             self.player.keybinds = self.keybinds
-            # Friendly wingmen
             for i in range(2):
                 wx = start_x - 120 - i * 85
                 wy = 160 + i * 95
                 self.allies.append(Plane(wx, wy, self.ally_sprite, player=False, direction=1, difficulty=self.difficulty, enemy_type="fighter", ally=True))
-            # Enemy fighter/bomber squadron
-            for i in range(4 + self.difficulty):
+            for _ in range(4 + self.difficulty):
                 ex = random.uniform(1100, self.world_width - 600)
                 ey = random.randint(80, 290)
                 etype = random.choices(["scout", "fighter", "bomber"], weights=[35, 45, 20])[0]
@@ -2447,11 +2831,10 @@ class Game:
             pal["city_density"] = 0.8 if self.aa_biome_id == "city" else 0.35
             pal["seed"] = 777 + self.selected_aa_biome_idx * 91
             self.current_theme = pal
-            self.background = self.make_gradient(pal["sky_top"], pal["sky_bottom"])
+            self.background = self.get_gradient(pal["sky_top"], pal["sky_bottom"])
             self.make_world(pal)
 
             if self.aa_biome_id == "snow":
-                # Long snowy mountain pass + arctic-white AA mounted on an ICY TRUCK!
                 peak_x = self.world_width - 520
                 for i, (tx_p, ty_p) in enumerate(self.terrain):
                     d = abs(tx_p - peak_x)
@@ -2461,41 +2844,30 @@ class Game:
                 tk = Truck(WIDTH // 2, self.terrain_y_at(WIDTH // 2), 1.0, 160, self.world_width - 160, difficulty=1, icy=True)
                 self.trucks.append(tk)
                 self.aa_carrier = tk
-                tx = tk.x
-                ty = tk.y - 22
-                self.player = Turret(tx, ty, self.snow_turret_base, self.snow_barrel, player=True, difficulty=self.difficulty)
+                self.player = Turret(tk.x, tk.y - 22, self.snow_turret_base, self.snow_barrel, player=True, difficulty=self.difficulty)
                 self.player.max_hp = 135
                 self.player.hp = 135
             elif self.aa_biome_id == "desert":
-                # Mount player AA turret on top of a moving Armored Desert Supply Train!
                 tr = Train(WIDTH // 2, 1.0, self.terrain_y_at, 320, self.world_width - 180)
                 self.trains.append(tr)
                 self.aa_carrier = tr
-                tx = tr.cars[1].x
-                ty = tr.cars[1].y - 34
-                self.player = Turret(tx, ty, self.player_turret_base, self.player_barrel, player=True, difficulty=self.difficulty)
+                self.player = Turret(tr.cars[1].x, tr.cars[1].y - 34, self.player_turret_base, self.player_barrel, player=True, difficulty=self.difficulty)
                 self.player.max_hp = 130
                 self.player.hp = 130
             elif self.aa_biome_id == "sea":
-                # Mount player AA turret on a patrolling Naval Warship!
                 ws = Warship(WIDTH // 2, self.terrain_y_at(WIDTH // 2), "cruiser", 0.85, 220, self.world_width - 220, difficulty=1)
                 self.warships.append(ws)
                 self.aa_carrier = ws
-                tx = ws.x
-                ty = ws.y - ws.h
-                self.player = Turret(tx, ty, self.player_turret_base, self.player_barrel, player=True, difficulty=self.difficulty)
+                self.player = Turret(ws.x, ws.y - ws.h, self.player_turret_base, self.player_barrel, player=True, difficulty=self.difficulty)
                 self.player.max_hp = 150
                 self.player.hp = 150
             else:
-                # City Convoy: mount player AA turret on a patrolling armored military truck!
                 for bx in range(180, self.world_width - 180, 260):
                     self.buildings.append(Building(bx, self.terrain_y_at(bx), 68, random.randint(80, 145), "tower", pal["window_col"]))
                 tk = Truck(WIDTH // 2, self.terrain_y_at(WIDTH // 2), 1.0, 160, self.world_width - 160, difficulty=1, icy=False)
                 self.trucks.append(tk)
                 self.aa_carrier = tk
-                tx = tk.x
-                ty = tk.y - 22
-                self.player = Turret(tx, ty, self.player_turret_base, self.player_barrel, player=True, difficulty=self.difficulty)
+                self.player = Turret(tk.x, tk.y - 22, self.player_turret_base, self.player_barrel, player=True, difficulty=self.difficulty)
                 self.player.max_hp = 115
                 self.player.hp = 115
 
@@ -2512,27 +2884,18 @@ class Game:
         y = random.randint(85, 295)
         etype = random.choices(["scout", "fighter", "bomber"], weights=[35, 45, 20])[0]
         self.enemies.append(
-            Plane(
-                x, y,
-                self.enemy_sprites[etype],
-                player=False,
-                direction=direction,
-                difficulty=self.difficulty + (self.wave // 3),
-                enemy_type=etype,
-            )
+            Plane(x, y, self.enemy_sprites[etype], player=False, direction=direction,
+                  difficulty=self.difficulty + (self.wave // 3), enemy_type=etype)
         )
 
     def spawn_boss(self, near_x: Optional[float] = None):
-        """Spawn a massive Sky Fortress Boss Dreadnought in any game mode."""
-        x = (near_x if near_x is not None else self.camera_x + WIDTH + 120)
-        y = 145
-        boss = Plane(x, y, self.enemy_sprites["boss"], player=False, direction=-1, difficulty=self.difficulty, enemy_type="boss")
+        x = near_x if near_x is not None else self.camera_x + WIDTH + 120
+        boss = Plane(x, 145, self.enemy_sprites["boss"], player=False, direction=-1, difficulty=self.difficulty, enemy_type="boss")
         self.enemies.append(boss)
         self.sfx.play("alarm", self.sfx_enabled)
         self.show_toast("WARNING: BOSS DREADNOUGHT INBOUND!", duration=150)
 
     def spawn_friendly_support(self, drop_supply: bool = True):
-        """Spawn friendly escort fighter and/or supply-drop aircraft in AA mode."""
         direction = random.choice([-1, 1])
         x = -90 if direction > 0 else WIDTH + 90
         y = random.randint(95, 195)
@@ -2544,17 +2907,14 @@ class Game:
             self.allies.append(
                 Plane(sx, random.randint(110, 165), self.ally_supply_sprite, player=False, direction=direction, difficulty=self.difficulty, enemy_type="bomber", ally=True)
             )
-            self.support_cooldown = 720  # 12 seconds at 60 FPS
+            self.support_cooldown = 720
 
     def spawn_particles(self, x: float, y: float, kind: str, amount: int):
         for _ in range(amount):
             self.particles.append(Particle(x, y, kind))
 
-    def window_to_canvas(self, pos: Tuple[int, int]) -> Tuple[float, float]:
-        sw, sh = max(1, self.screen.get_width()), max(1, self.screen.get_height())
-        return (pos[0] * WIDTH / sw, pos[1] * HEIGHT / sh)
-
     def all_missile_candidates(self) -> List:
+        """Pure read-only query of lockable targets (no simulation side effects)."""
         cands: List = list(self.enemies)
         for fd in self.fuel_depots:
             if fd.alive:
@@ -2566,15 +2926,6 @@ class Game:
             for car in tr.cars:
                 if car.alive:
                     cands.append(car)
-        for tk in self.trucks:
-            if not tk.alive:
-                continue
-            tk.update(self.terrain_y_at, target=self.player if self.state in ("PLAY_PILOT", "PLAY_STRIKE") else None)
-            if self.state in ("PLAY_PILOT", "PLAY_STRIKE"):
-                tk_shot = tk.try_shoot(self.player, self.difficulty)
-                if tk_shot:
-                    self.bullets.append(tk_shot)
-
         for ws in self.warships:
             if ws.alive:
                 cands.append(ws)
@@ -2596,6 +2947,10 @@ class Game:
                 best = obj
         return best
 
+    # -----------------------------------------------------------------------
+    # Input Handling
+    # -----------------------------------------------------------------------
+
     def handle_events(self):
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -2608,7 +2963,16 @@ class Game:
                 if self.state == "SETTINGS":
                     for rect, action in self.clickable_rects:
                         if rect.collidepoint(mx, my):
-                            if action == "set:fullscreen":
+                            if action == "set:res_dec":
+                                self.change_resolution(-1)
+                            elif action == "set:res_inc":
+                                self.change_resolution(1)
+                            elif action.startswith("set:aa:"):
+                                self.set_aa_level(int(action.split(":")[2]), toast=True)
+                            elif action == "set:scale_filter":
+                                self.scale_filter = "SMOOTH" if self.scale_filter == "SHARP" else "SHARP"
+                                self.sfx.play("click", self.sfx_enabled)
+                            elif action == "set:fullscreen":
                                 self.toggle_fullscreen()
                             elif action == "set:difficulty":
                                 self.difficulty = (self.difficulty % 3) + 1
@@ -2723,9 +3087,15 @@ class Game:
                 elif self.state == "SETTINGS":
                     if event.key == pygame.K_ESCAPE:
                         self.state = self.paused_from_state if self.paused_from_state else "MENU"
+                    elif event.key in (pygame.K_LEFT, pygame.K_LEFTBRACKET):
+                        self.change_resolution(-1)
+                    elif event.key in (pygame.K_RIGHT, pygame.K_RIGHTBRACKET):
+                        self.change_resolution(1)
                     elif event.key == pygame.K_k:
                         self.rebinding_action = None
                         self.state = "KEYBINDS"
+                    elif event.key == pygame.K_a:
+                        self.set_aa_level((self.aa_idx + 1) % len(AA_LEVELS), toast=True)
                     elif event.key == pygame.K_g:
                         order = ["NORMAL", "HIGH", "HDR"]
                         self.graphics_mode = order[(order.index(self.graphics_mode) + 1) % 3]
@@ -2842,9 +3212,7 @@ class Game:
                             self.player.flares -= 1
                             self.player.flare_cooldown = 90
                             self.sfx.play("flare", self.sfx_enabled)
-                            # Deploy glowing countermeasures that clear incoming enemy projectiles!
-                            for _ in range(14):
-                                self.spawn_particles(self.player.x, self.player.y, "fire", 1)
+                            self.spawn_particles(self.player.x, self.player.y, "fire", 14)
                             self.particles.append(Particle(self.player.x, self.player.y, "ring"))
                             for b in self.bullets[:]:
                                 if b.owner == "enemy" and math.hypot(b.x - self.player.x, b.y - self.player.y) < 220:
@@ -2903,6 +3271,10 @@ class Game:
         self.toast_msg = msg
         self.toast_timer = duration
 
+    # -----------------------------------------------------------------------
+    # Save / Load
+    # -----------------------------------------------------------------------
+
     def save_game(self):
         try:
             os.makedirs(SAVE_DIR, exist_ok=True)
@@ -2916,6 +3288,9 @@ class Game:
                 "score": self.score,
                 "difficulty": self.difficulty,
                 "graphics_mode": self.graphics_mode,
+                "resolution_idx": self.resolution_idx,
+                "aa_idx": self.aa_idx,
+                "scale_filter": self.scale_filter,
                 "screen_shake_enabled": self.screen_shake_enabled,
                 "weather_enabled": self.weather_enabled,
                 "show_fps": self.show_fps,
@@ -2952,6 +3327,15 @@ class Game:
             gfx = data.get("graphics_mode", "HIGH")
             if gfx in ("NORMAL", "HIGH", "HDR"):
                 self.graphics_mode = gfx
+            sf = data.get("scale_filter", "SMOOTH")
+            if sf in ("SHARP", "SMOOTH"):
+                self.scale_filter = sf
+            loaded_aa = int(clamp(data.get("aa_idx", DEFAULT_AA_IDX), 0, len(AA_LEVELS) - 1))
+            if loaded_aa != self.aa_idx:
+                self.set_aa_level(loaded_aa, toast=False)
+            res_idx = int(clamp(data.get("resolution_idx", DEFAULT_RESOLUTION_IDX), 0, len(RESOLUTIONS) - 1))
+            if res_idx != self.resolution_idx:
+                self.apply_resolution(res_idx, toast=False)
             self.screen_shake_enabled = bool(data.get("screen_shake_enabled", True))
             self.weather_enabled = bool(data.get("weather_enabled", True))
             self.show_fps = bool(data.get("show_fps", False))
@@ -2964,15 +3348,11 @@ class Game:
         except Exception:
             pass
 
-    def toggle_fullscreen(self):
-        self.fullscreen = not self.fullscreen
-        if self.fullscreen:
-            self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
-        else:
-            self.screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.RESIZABLE)
+    # -----------------------------------------------------------------------
+    # Combat & Destruction
+    # -----------------------------------------------------------------------
 
     def carve_crater(self, world_x: float, radius: float = 38.0, depth: float = 16.0):
-        """Carve a permanent blast crater directly into the terrain + leave scorched rim."""
         if self.current_theme.get("biome_type") == "sea":
             return
         for i, (tx, ty) in enumerate(self.terrain):
@@ -2985,13 +3365,13 @@ class Game:
     def explode(self, x: float, y: float, big: bool = False):
         self.sfx.play("explosion" if big else "hit", self.sfx_enabled)
         self.particles.append(Particle(x, y, "ring"))
-        self.spawn_particles(x, y, "fire", 28 if big else 9)
-        self.spawn_particles(x, y, "smoke", 12 if big else 4)
+        self.spawn_particles(x, y, "fire", 24 if big else 8)
+        self.spawn_particles(x, y, "smoke", 10 if big else 3)
         if big:
-            self.spawn_particles(x, y, "debris", 14)
-            self.shake = max(self.shake, 10.0)
+            self.spawn_particles(x, y, "debris", 12)
+            self.shake = max(self.shake, 9.5)
         else:
-            self.shake = max(self.shake, 3.0)
+            self.shake = max(self.shake, 2.8)
 
     def apply_splash_damage(self, x: float, y: float, radius: float, damage: int, owner: str):
         if owner == "player":
@@ -3003,13 +3383,11 @@ class Game:
                     enemy.hp -= int(damage * falloff)
                     if enemy.hp <= 0:
                         self.handle_target_destroyed(enemy)
-
             for fd in self.fuel_depots:
                 if fd.alive and math.hypot(fd.x - x, fd.center_y - y) <= radius:
                     fd.hp -= damage
                     if fd.hp <= 0:
                         self.destroy_fuel_depot(fd)
-
             for rd in self.radars:
                 if rd.alive and math.hypot(rd.x - x, rd.center_y - y) <= radius:
                     rd.hp -= damage
@@ -3019,20 +3397,17 @@ class Game:
                         self.credits += 60
                         self.level_kills += 1
                         self.explode(rd.x, rd.center_y, big=True)
-
             for b in self.buildings:
                 if not b.destroyed and math.hypot(b.x - x, b.center_y - y) <= radius + 16:
                     b.hp -= int(damage * 0.85)
                     if b.hp <= 0:
                         self.destroy_building(b)
-
             for tr in self.trains:
                 for car in tr.cars:
                     if car.alive and math.hypot(car.x - x, car.center_y - y) <= radius + 10:
                         car.hp -= damage
                         if car.hp <= 0:
                             self.destroy_train_car(car)
-
             for tk in self.trucks:
                 if tk.alive and abs(tk.x - x) <= radius + 24 and abs(tk.center_y - y) <= radius + 16:
                     tk.hp -= damage
@@ -3042,7 +3417,6 @@ class Game:
                         self.credits += 40
                         self.level_kills += 1
                         self.explode(tk.x, tk.center_y, big=True)
-
             for ws in self.warships:
                 if ws.alive and abs(ws.x - x) <= radius + ws.w * 0.45 and abs(ws.center_y - y) <= radius + ws.h * 0.6:
                     ws.hp -= damage
@@ -3065,7 +3439,6 @@ class Game:
         self.credits += 70
         self.level_kills += 1
         self.explode(fd.x, fd.center_y, big=True)
-        # Chain reaction blast!
         self.apply_splash_damage(fd.x, fd.center_y, fd.splash_radius, 95, "player")
 
     def destroy_building(self, b: Building):
@@ -3075,7 +3448,7 @@ class Game:
         b.alive = False
         self.score += 120
         self.credits += 35
-        self.spawn_particles(b.x, b.ground_y - b.h * 0.5, "rubble", 18)
+        self.spawn_particles(b.x, b.ground_y - b.h * 0.5, "rubble", 16)
         self.explode(b.x, b.ground_y - b.h * 0.45, big=True)
 
     def destroy_warship(self, ws: Warship):
@@ -3089,7 +3462,7 @@ class Game:
             self.strike_ground_kills += 1
         self.explode(ws.x - 24, ws.center_y, big=True)
         self.explode(ws.x + 24, ws.center_y, big=True)
-        self.spawn_particles(ws.x, ws.y, "dirt", 14)
+        self.spawn_particles(ws.x, ws.y, "dirt", 12)
 
     def destroy_train_car(self, car: TrainCar):
         if not car.alive:
@@ -3128,8 +3501,12 @@ class Game:
             if self.state == "PLAY_AA" and self.score > 0 and self.score % 700 == 0:
                 self.wave += 1
                 self.banner_timer = 110
-                if self.state == "PLAY_AA" and self.wave % 3 == 0:
+                if self.wave % 3 == 0:
                     self.spawn_boss(near_x=self.camera_x + WIDTH + 120)
+
+    # -----------------------------------------------------------------------
+    # Simulation Update
+    # -----------------------------------------------------------------------
 
     def update(self):
         if self.toast_timer > 0:
@@ -3139,6 +3516,7 @@ class Game:
             if self.logo_timer >= 170:
                 self.state = "MENU"
             return
+
         self.searchlight_ang += 0.015
         self.wave_phase += 0.045
         for i, (cx, cy, cw, spd) in enumerate(self.clouds):
@@ -3148,14 +3526,12 @@ class Game:
             self.clouds[i] = (cx, cy, cw, spd)
 
         btype_live = self.current_theme.get("biome_type", "town")
-        # Animate birds gliding across sky
         for b in self.birds:
             b[0] += b[2]
             b[3] += 0.14
             if b[0] > WIDTH + 40:
                 b[0] = -40
                 b[1] = random.uniform(60, 230)
-        # Animate snow in mountain biome
         if btype_live == "mountain" and self.weather_enabled:
             for fl in self.snow_flakes:
                 fl[0] -= fl[3] * 0.7
@@ -3165,14 +3541,12 @@ class Game:
                     fl[0] = random.uniform(0, WIDTH + 80)
                 if fl[0] < -10:
                     fl[0] = WIDTH + 10
-        # Animate blowing sand wisps in desert biome
         if btype_live == "desert" and self.weather_enabled:
             for sw in self.sand_wisps:
                 sw[0] -= sw[3]
                 if sw[0] < -sw[2]:
                     sw[0] = WIDTH + random.uniform(10, 80)
                     sw[1] = random.uniform(HEIGHT - 280, HEIGHT - 110)
-        # Animate distant ocean horizon ships in sea biome
         if btype_live == "sea":
             for sh in self.bg_ships:
                 sh[0] += sh[1]
@@ -3180,7 +3554,6 @@ class Game:
                     sh[0] = WIDTH + 70
                 elif sh[0] > WIDTH + 80:
                     sh[0] = -70
-        # Animate distant airship drifting across city sky
         if btype_live == "town":
             self.bg_blimp_x += 0.22
             if self.bg_blimp_x > WIDTH + 120:
@@ -3196,28 +3569,6 @@ class Game:
 
         if self.shake > 0:
             self.shake = max(0.0, self.shake - 0.6)
-        # Boost fuel bar for aircraft modes
-        if self.state in ("PLAY_PILOT", "PLAY_STRIKE") and self.player:
-            pygame.draw.rect(self.canvas, (52, 58, 68), (26, 114, 180, 8), border_radius=3)
-            pygame.draw.rect(self.canvas, CYAN if not self.player.boosting else ORANGE, (26, 114, int(180 * self.player.boost_fuel / 100.0), 8), border_radius=3)
-            self.canvas.blit(self.small.render("BOOST", True, CYAN), (214, 109))
-
-        if self.show_fps:
-            fps_val = int(self.clock.get_fps())
-            self.canvas.blit(self.small.render(f"{self.graphics_mode}  |  FPS {fps_val}", True, YELLOW), (WIDTH - 156, HEIGHT - 28))
-
-        # Boss Health Bar at top-center
-        bosses = [e for e in self.enemies if isinstance(e, Plane) and e.enemy_type == "boss"]
-        if bosses:
-            boss = bosses[0]
-            bw, bh = 440, 18
-            bx = (WIDTH - bw) // 2
-            by = 22
-            pygame.draw.rect(self.canvas, INK, (bx - 4, by - 4, bw + 8, bh + 8), border_radius=6)
-            pygame.draw.rect(self.canvas, (52, 22, 26), (bx, by, bw, bh), border_radius=4)
-            pygame.draw.rect(self.canvas, RED, (bx, by, int(bw * clamp(boss.hp / max(1, boss.max_hp), 0, 1)), bh), border_radius=4)
-            self.draw_text(f"BOSS DREADNOUGHT  {max(0, int(boss.hp))}/{boss.max_hp}", self.small, YELLOW, (WIDTH // 2, by + bh + 14))
-
         if self.banner_timer > 0:
             self.banner_timer -= 1
         if self.shop_feedback_timer > 0:
@@ -3230,24 +3581,31 @@ class Game:
         mouse_buttons = pygame.mouse.get_pressed()
         mouse_virtual = self.window_to_canvas(pygame.mouse.get_pos())
 
-        # Animate world radar dishes & military supply trains
         for rd in self.radars:
             if rd.alive:
                 rd.update()
         for tr in self.trains:
             tr.update(self.terrain_y_at)
             loco = tr.cars[0]
-            if loco.alive and random.random() < 0.25:
+            if loco.alive and random.random() < 0.22:
                 self.spawn_particles(loco.x + (20 if tr.speed >= 0 else -20), loco.y - 46, "smoke", 1)
             if self.state in ("PLAY_PILOT", "PLAY_STRIKE"):
                 tshot = tr.try_shoot(self.player, self.difficulty)
                 if tshot:
                     self.bullets.append(tshot)
+        for tk in self.trucks:
+            if not tk.alive:
+                continue
+            tk.update(self.terrain_y_at, target=self.player if self.state in ("PLAY_PILOT", "PLAY_STRIKE") else None)
+            if self.state in ("PLAY_PILOT", "PLAY_STRIKE"):
+                tk_shot = tk.try_shoot(self.player, self.difficulty)
+                if tk_shot:
+                    self.bullets.append(tk_shot)
         for ws in self.warships:
             if not ws.alive:
                 continue
             ws.update(self.terrain_y_at, self.wave_phase, target=self.player if self.state in ("PLAY_PILOT", "PLAY_STRIKE") else None)
-            if ws.kind != "carrier" and random.random() < 0.16:
+            if ws.kind != "carrier" and random.random() < 0.14:
                 self.spawn_particles(ws.x, ws.y - ws.h - 24, "smoke", 1)
             if self.state in ("PLAY_PILOT", "PLAY_STRIKE"):
                 shot = ws.try_shoot(self.player, self.difficulty)
@@ -3265,11 +3623,9 @@ class Game:
                     self.bullets.append(shot)
                     self.sfx.play("cannon", self.sfx_enabled)
             btype = self.current_theme.get("biome_type", "town")
-            # Smooth look-ahead horizontally based on speed & heading
             look_ahead = WIDTH * (0.24 if btype == "desert" else 0.28) + clamp(self.player.vx * 18, -110, 150)
             target_cx = clamp(self.player.x - (WIDTH * 0.48 - look_ahead * 0.45), 0, self.world_width - WIDTH)
             self.camera_x += (target_cx - self.camera_x) * 0.085
-            # Biome-specific vertical camera feel
             if btype == "mountain":
                 target_cy = clamp((self.player.y - HEIGHT * 0.42) * 0.30, -48, 34)
                 self.camera_y += (target_cy - self.camera_y) * 0.06
@@ -3281,7 +3637,7 @@ class Game:
                 self.camera_y += (target_cy - self.camera_y) * 0.06
             else:
                 self.camera_y += (0.0 - self.camera_y) * 0.08
-            if random.random() < 0.38:
+            if random.random() < 0.35:
                 tx, ty = self.player.tail_pos()
                 self.spawn_particles(tx, ty, "fire" if self.player.boosting else "smoke", 2 if self.player.boosting else 1)
 
@@ -3299,7 +3655,6 @@ class Game:
                     self.state = "CAMPAIGN_WIN" if self.level >= len(LEVEL_SPECS) else "LEVEL_COMPLETE"
                     return
             else:
-                # Dogfight & Strike: spawn enemy reinforcements & refill bombs/missiles per wave
                 enemy_planes = [e for e in self.enemies if isinstance(e, Plane)]
                 if len(enemy_planes) < 3 + self.difficulty:
                     self.spawn_timer -= 1
@@ -3307,7 +3662,9 @@ class Game:
                         ex = self.camera_x + WIDTH + 90 if random.random() < 0.6 else max(80, self.camera_x - 90)
                         ey = random.randint(85, 290)
                         etype = random.choices(["scout", "fighter", "bomber"], weights=[35, 45, 20])[0]
-                        self.enemies.append(Plane(ex, ey, self.enemy_sprites[etype], player=False, direction=-1 if ex > self.player.x else 1, difficulty=self.difficulty, enemy_type=etype))
+                        self.enemies.append(Plane(ex, ey, self.enemy_sprites[etype], player=False,
+                                                  direction=-1 if ex > self.player.x else 1,
+                                                  difficulty=self.difficulty, enemy_type=etype))
                         self.spawn_timer = max(45, 110 - self.wave * 6)
                 if self.strike_air_kills > 0 and self.strike_air_kills >= self.wave * 6:
                     self.wave += 1
@@ -3324,7 +3681,6 @@ class Game:
                 pygame.mouse.set_visible(True)
                 return
         else:
-            # Keep AA turret riding smoothly on its moving platform (Train / Warship / Truck)
             if self.aa_carrier is not None:
                 if isinstance(self.aa_carrier, Train):
                     car = self.aa_carrier.cars[1]
@@ -3339,19 +3695,8 @@ class Game:
                     self.player.x = self.aa_carrier.x
                     self.player.y = self.aa_carrier.y - 22
                     self.aa_carrier.hp = max(0, self.player.hp)
-            # Player controls moving AA vehicle speed with A/D or LEFT/RIGHT!
-            if self.aa_carrier is not None:
-                v_spd = 0.0
-                if keys[pygame.K_a] or keys[pygame.K_LEFT]:
-                    v_spd = -3.4
-                elif keys[pygame.K_d] or keys[pygame.K_RIGHT]:
-                    v_spd = 3.4
-                else:
-                    v_spd = 0.0
-                if isinstance(self.aa_carrier, Train):
-                    self.aa_carrier.speed = v_spd
-                else:
-                    self.aa_carrier.speed = v_spd
+                v_spd = -3.4 if (keys[pygame.K_a] or keys[pygame.K_LEFT]) else (3.4 if (keys[pygame.K_d] or keys[pygame.K_RIGHT]) else 0.0)
+                self.aa_carrier.speed = v_spd
 
             target_cx = clamp(self.player.x - WIDTH * 0.45, 0, max(0, self.world_width - WIDTH))
             self.camera_x += (target_cx - self.camera_x) * 0.12
@@ -3371,7 +3716,6 @@ class Game:
                 self.spawn_enemy_plane()
                 self.spawn_timer = max(35, 112 - self.wave * 8 - self.difficulty * 12)
 
-        # Friendly utility aircraft AI & supply crate drops
         if self.state == "PLAY_AA":
             self.support_timer -= 1
             if self.support_timer <= 0 and len(self.allies) == 0:
@@ -3380,27 +3724,21 @@ class Game:
 
         for ally in self.allies[:]:
             ally.update(target=None, world_width=self.world_width)
-            if random.random() < 0.28:
+            if random.random() < 0.25:
                 tx, ty = ally.tail_pos()
                 self.spawn_particles(tx, ty, "trail", 1)
-
-            # Supply plane drops repair crate near player turret in AA mode
             if self.state == "PLAY_AA" and ally.enemy_type == "bomber" and ally.bomb_cooldown <= 0:
                 if abs(ally.x - self.player.x) < 120:
                     ally.bomb_cooldown = 400
                     self.crates.append(SupplyCrate(ally.x, ally.y + 14))
-
-            # Escort fighter fires at nearby enemy planes
             enemy_planes = [e for e in self.enemies if isinstance(e, Plane)]
             if ally.cooldown <= 0 and enemy_planes:
                 nearest = min(enemy_planes, key=lambda ep: math.hypot(ep.x - ally.x, ep.y - ally.y))
                 if math.hypot(nearest.x - ally.x, nearest.y - ally.y) < 560:
-                    aim = math.atan2(nearest.y - ally.y, nearest.x - ally.x)
-                    ally.angle = aim
+                    ally.angle = math.atan2(nearest.y - ally.y, nearest.x - ally.x)
                     shot = ally.shoot()
                     if shot:
                         self.bullets.append(shot)
-
             if self.state == "PLAY_AA":
                 if ally.x < -190 or ally.x > WIDTH + 190:
                     self.allies.remove(ally)
@@ -3411,8 +3749,7 @@ class Game:
                     ally.direction = -1
 
         for crate in self.crates[:]:
-            healed = crate.update(self.terrain_y_at, self.player if self.state == "PLAY_AA" else None)
-            if healed:
+            if crate.update(self.terrain_y_at, self.player if self.state == "PLAY_AA" else None):
                 self.spawn_particles(crate.x, crate.y, "ring", 1)
             if not crate.alive:
                 self.crates.remove(crate)
@@ -3427,12 +3764,9 @@ class Game:
                         if shot:
                             self.bullets.append(shot)
             else:
-                if self.state in ("PLAY_PILOT", "PLAY_STRIKE") and not enemy.ally:
-                    enemy.chase_target = self.player
-                else:
-                    enemy.chase_target = None
+                enemy.chase_target = self.player if (self.state in ("PLAY_PILOT", "PLAY_STRIKE") and not enemy.ally) else None
                 enemy.update(target=self.player if self.state == "PLAY_AA" else None, world_width=self.world_width)
-                if random.random() < 0.25:
+                if random.random() < 0.22:
                     tx, ty = enemy.tail_pos()
                     self.spawn_particles(tx, ty, "smoke", 1)
                 if self.state == "PLAY_AA":
@@ -3446,7 +3780,6 @@ class Game:
                         enemy.direction = 1
                     elif enemy.x > self.world_width - 420:
                         enemy.direction = -1
-                    # Active air-to-air dogfight shooting!
                     if self.player and enemy.cooldown <= 0:
                         dist = math.hypot(self.player.x - enemy.x, self.player.y - enemy.y)
                         if dist < 680 and random.random() < (0.018 + 0.012 * self.difficulty):
@@ -3458,7 +3791,7 @@ class Game:
             bullet.update(self.world_width)
             if bullet.kind == "missile":
                 self.spawn_particles(bullet.x, bullet.y, "trail", 1)
-            elif bullet.kind == "bomb" and random.random() < 0.45:
+            elif bullet.kind == "bomb" and random.random() < 0.42:
                 self.spawn_particles(bullet.x, bullet.y, "smoke", 1)
             if not bullet.active:
                 self.bullets.remove(bullet)
@@ -3468,9 +3801,8 @@ class Game:
                 btype_hit = self.current_theme.get("biome_type", "town")
                 if bullet.kind in ("bomb", "missile"):
                     if btype_hit == "sea":
-                        # Giant ocean water burst + CANCEL/DESTROY nearby bullets in the splash zone!
                         self.sfx.play("splash", self.sfx_enabled)
-                        self.spawn_particles(bullet.x, bullet.y, "water", 36 if bullet.kind == "bomb" else 22)
+                        self.spawn_particles(bullet.x, bullet.y, "water", 32 if bullet.kind == "bomb" else 20)
                         self.particles.append(Particle(bullet.x, bullet.y, "ring"))
                         self.shake = max(self.shake, 7.5)
                         cancel_r = max(125.0, bullet.splash_radius * 1.15)
@@ -3479,16 +3811,16 @@ class Game:
                                 self.bullets.remove(ob)
                                 self.spawn_particles(ob.x, ob.y, "water", 3)
                     elif btype_hit == "mountain":
-                        self.spawn_particles(bullet.x, bullet.y, "snow", 30)
+                        self.spawn_particles(bullet.x, bullet.y, "snow", 26)
                         self.carve_crater(bullet.x, 42.0 if bullet.kind == "bomb" else 28.0, 18.0 if bullet.kind == "bomb" else 11.0)
                         self.explode(bullet.x, bullet.y, big=True)
                     elif btype_hit == "desert":
-                        self.spawn_particles(bullet.x, bullet.y, "sand", 32)
+                        self.spawn_particles(bullet.x, bullet.y, "sand", 28)
                         self.carve_crater(bullet.x, 44.0 if bullet.kind == "bomb" else 28.0, 18.0 if bullet.kind == "bomb" else 11.0)
                         self.explode(bullet.x, bullet.y, big=True)
                     elif btype_hit == "forest":
-                        self.spawn_particles(bullet.x, bullet.y, "leaf", 26)
-                        self.spawn_particles(bullet.x, bullet.y, "dirt", 14)
+                        self.spawn_particles(bullet.x, bullet.y, "leaf", 22)
+                        self.spawn_particles(bullet.x, bullet.y, "dirt", 12)
                         self.carve_crater(bullet.x, 42.0 if bullet.kind == "bomb" else 28.0, 18.0 if bullet.kind == "bomb" else 11.0)
                         self.explode(bullet.x, bullet.y, big=True)
                     else:
@@ -3497,12 +3829,11 @@ class Game:
                         self.explode(bullet.x, bullet.y, big=True)
                     self.apply_splash_damage(bullet.x, bullet.y, bullet.splash_radius, bullet.damage, bullet.owner)
                 else:
-                    # Gunshot impact mark + biome-matched mini puff
                     hit_pk = "water" if btype_hit == "sea" else ("snow" if btype_hit == "mountain" else ("sand" if btype_hit == "desert" else ("leaf" if btype_hit == "forest" else "dirt")))
                     self.spawn_particles(bullet.x, bullet.y, hit_pk, 4)
                     if btype_hit != "sea":
                         self.bullet_marks.append((bullet.x, self.terrain_y_at(bullet.x), btype_hit))
-                        if len(self.bullet_marks) > 160:
+                        if len(self.bullet_marks) > 140:
                             self.bullet_marks.pop(0)
                 if bullet in self.bullets:
                     self.bullets.remove(bullet)
@@ -3510,7 +3841,6 @@ class Game:
 
             hit_done = False
             if bullet.owner == "player":
-                # Check enemies
                 for target in self.enemies[:]:
                     ty = target.center_y if hasattr(target, "center_y") else target.y
                     r = 34 if isinstance(target, Plane) else 30
@@ -3527,7 +3857,6 @@ class Game:
                                 self.handle_target_destroyed(target)
                         break
 
-                # Check fuel depots
                 if not hit_done:
                     for fd in self.fuel_depots:
                         if fd.alive and math.hypot(bullet.x - fd.x, bullet.y - fd.center_y) < 32:
@@ -3542,16 +3871,12 @@ class Game:
                                     self.destroy_fuel_depot(fd)
                             break
 
-                # Check radar towers
                 if not hit_done:
                     for rd in self.radars:
                         if rd.alive and math.hypot(bullet.x - rd.x, bullet.y - rd.center_y) < 32:
                             hit_done = True
                             self.bullets.remove(bullet)
-                            if bullet.kind in ("bomb", "missile"):
-                                rd.hp -= bullet.damage
-                            else:
-                                rd.hp -= bullet.damage
+                            rd.hp -= bullet.damage
                             self.explode(bullet.x, bullet.y, big=(rd.hp <= 0))
                             if rd.hp <= 0:
                                 rd.alive = False
@@ -3560,7 +3885,6 @@ class Game:
                                 self.level_kills += 1
                             break
 
-                # Check train cars
                 if not hit_done:
                     for tr in self.trains:
                         for car in tr.cars:
@@ -3579,7 +3903,6 @@ class Game:
                         if hit_done:
                             break
 
-                # Check armored AA gun-trucks
                 if not hit_done:
                     for tk in self.trucks:
                         if tk.alive and abs(bullet.x - tk.x) < 30 and abs(bullet.y - tk.center_y) < 20:
@@ -3599,7 +3922,6 @@ class Game:
                                     self.explode(tk.x, tk.center_y, big=True)
                             break
 
-                # Check naval warships
                 if not hit_done:
                     for ws in self.warships:
                         if ws.alive and abs(bullet.x - ws.x) < ws.w * 0.52 and abs(bullet.y - ws.center_y) < ws.h * 0.85:
@@ -3633,32 +3955,34 @@ class Game:
             particle.update()
             if particle.life <= 0:
                 self.particles.remove(particle)
+        # Keep particle count bounded for steady 60 FPS
+        if len(self.particles) > 360:
+            self.particles = self.particles[-360:]
 
     # -----------------------------------------------------------------------
     # Drawing Helpers
     # -----------------------------------------------------------------------
 
-    def draw_text(self, text: str, font: pygame.font.Font, color, center: Tuple[int, int]):
-        image = font.render(text, True, color)
-        self.canvas.blit(image, image.get_rect(center=center))
-
     def draw_ridge(self, points: List[Tuple[int, int]], color, parallax: float):
         if not points:
             return
+        use_aa = AA_LEVELS[self.aa_idx] >= 2
         offset = -(self.camera_x * parallax)
-        poly = [(int(x + offset), y) for x, y in points]
-        poly.extend([(int(points[-1][0] + offset), HEIGHT), (int(points[0][0] + offset), HEIGHT)])
-        pygame.draw.polygon(self.canvas, color, poly)
-        if self.graphics_mode in ("HIGH", "HDR") and len(points) >= 2:
-            crest = [(int(x + offset), y) for x, y in points]
-            pygame.draw.lines(self.canvas, lighten(color, 1.18), False, crest, 1)
+        poly = [(int(x + offset), y) for x, y in points if -80 <= x + offset <= WIDTH + 80]
+        if len(poly) < 2:
+            return
+        full_poly = poly + [(poly[-1][0], HEIGHT), (poly[0][0], HEIGHT)]
+        aa_polygon(self.canvas, color, full_poly, aa=use_aa)
+        if self.graphics_mode in ("HIGH", "HDR"):
+            aa_lines(self.canvas, lighten(color, 1.22), poly, width=2, aa=use_aa)
 
     def draw_bg_skyline(self):
         btype = self.current_theme.get("biome_type", "town")
         if btype in ("sea", "forest"):
-            return  # keep ocean/forest horizon clean of city blocks
+            return
         offset = -(self.camera_x * 0.24)
         col = darken(self.current_theme["mid_ridge"], 0.90)
+        rim = lighten(col, 1.22)
         win_col = self.current_theme.get("window_col", YELLOW)
         blink = int(self.wave_phase * 1.4) % 2 == 0
         for idx, (bx, bw, bh) in enumerate(self.bg_skyline):
@@ -3668,16 +3992,13 @@ class Game:
             base_y = HEIGHT - 155
             top_y = base_y - bh
             if btype == "desert":
-                # Flat desert mesas & industrial oil pumpjack silhouettes instead of skyscrapers
                 pygame.draw.polygon(self.canvas, col, [(sx - 12, base_y + 18), (sx + 6, top_y + 22), (sx + bw - 6, top_y + 22), (sx + bw + 12, base_y + 18)])
                 if idx % 5 == 0:
-                    # Animated oil pumpjack rocking smoothly
                     px = sx + bw // 2
                     arm_tilt = math.sin(self.wave_phase * 1.6 + idx) * 8
                     pygame.draw.line(self.canvas, darken(col, 0.7), (px, base_y), (px, base_y - 26), 2)
                     pygame.draw.line(self.canvas, darken(col, 0.7), (px - 14, base_y - 26 - arm_tilt), (px + 14, base_y - 26 + arm_tilt), 3)
             elif btype == "mountain":
-                # Spinning alpine wind turbines on ridge crests!
                 if idx % 3 == 0:
                     tx = sx + bw // 2
                     ty = base_y - min(bh, 70)
@@ -3687,22 +4008,19 @@ class Game:
                         pygame.draw.line(self.canvas, WHITE, (tx, ty), (int(tx + math.cos(ang) * 20), int(ty + math.sin(ang) * 20)), 2)
                     pygame.draw.circle(self.canvas, STEEL_LIGHT, (tx, ty), 3)
             else:
-                # Alive city buildings: lit window specks + rooftop beacons + rotating cranes
                 pygame.draw.rect(self.canvas, col, (sx, top_y, bw, bh + 18))
-                pygame.draw.rect(self.canvas, lighten(col, 1.15), (sx, top_y, bw, 3))
+                pygame.draw.line(self.canvas, rim, (sx, top_y), (sx + bw, top_y), 2)
                 if bh > 55:
                     for wy in range(top_y + 10, base_y - 10, 14):
                         for wx in range(sx + 6, sx + bw - 8, 12):
                             if (wx + wy + idx) % 3 == 0:
                                 pygame.draw.rect(self.canvas, win_col, (wx, wy, 5, 6))
                 if idx % 4 == 0 and bh > 80:
-                    # Antenna + blinking red aviation beacon
                     ax = sx + bw // 2
                     pygame.draw.line(self.canvas, STEEL_LIGHT, (ax, top_y), (ax, top_y - 18), 1)
                     if blink:
                         pygame.draw.circle(self.canvas, RED, (ax, top_y - 19), 2)
                 elif idx % 7 == 0 and bh > 60:
-                    # Animated rooftop construction crane
                     cx = sx + bw // 2
                     sway = math.sin(self.wave_phase * 0.6 + idx) * 8
                     pygame.draw.line(self.canvas, darken(col, 0.72), (cx, top_y), (cx, top_y - 34), 2)
@@ -3713,9 +4031,8 @@ class Game:
         btype = self.current_theme.get("biome_type", "town")
         is_night = self.current_theme.get("night", False)
 
-        # Gliding birds / seagulls (daytime skies)
         if not is_night:
-            bird_col = WHITE if btype == "sea" else (52, 62, 74)
+            bird_col = WHITE if btype == "sea" else (48, 58, 70)
             for bx, by, _, flap in self.birds:
                 wf = math.sin(flap) * 4.5
                 ix, iy = int(bx), int(by)
@@ -3723,37 +4040,31 @@ class Game:
                 pygame.draw.line(self.canvas, bird_col, (ix, iy), (ix + 7, int(iy - wf)), 1)
 
         if btype == "sea":
-            # Distant drifting ships on horizon + coastal lighthouse beam
-            for sh_x, sh_spd, sh_w in self.bg_ships:
+            for sh_x, _, sh_w in self.bg_ships:
                 ix, iy = int(sh_x), HEIGHT - 156
                 hw = int(sh_w // 2)
                 pygame.draw.polygon(self.canvas, (52, 82, 108), [(ix - hw, iy), (ix + hw, iy), (ix + hw - 4, iy - 7), (ix - hw + 4, iy - 7)])
                 pygame.draw.rect(self.canvas, (68, 100, 126), (ix - 5, iy - 13, 10, 6))
-            # Distant lighthouse island on far left
             lh_x = int(140 - (self.camera_x * 0.08) % 240)
             lh_y = HEIGHT - 152
             pygame.draw.polygon(self.canvas, (68, 86, 98), [(lh_x - 36, lh_y + 8), (lh_x + 36, lh_y + 8), (lh_x + 14, lh_y - 10), (lh_x - 16, lh_y - 10)])
             pygame.draw.rect(self.canvas, OFF_WHITE, (lh_x - 4, lh_y - 36, 8, 26))
             pygame.draw.rect(self.canvas, RED, (lh_x - 4, lh_y - 26, 8, 6))
             sweep = math.sin(self.wave_phase * 0.8) * 95
-            beam = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-            pygame.draw.polygon(beam, (255, 248, 200, 26), [(lh_x, lh_y - 36), (lh_x + sweep + 65, lh_y - 95), (lh_x + sweep - 15, lh_y - 115)])
-            self.canvas.blit(beam, (0, 0))
-
+            self._lighthouse_surf.fill((0, 0, 0, 0))
+            pygame.draw.polygon(self._lighthouse_surf, (255, 248, 200, 28),
+                                [(lh_x, lh_y - 36), (int(lh_x + sweep + 65), lh_y - 95), (int(lh_x + sweep - 15), lh_y - 115)])
+            self.canvas.blit(self._lighthouse_surf, (0, 0))
         elif btype == "desert" and self.weather_enabled:
-            # Drifting golden sand/dust wisps across dunes
             for sw_x, sw_y, sw_w, _ in self.sand_wisps:
                 pygame.draw.line(self.canvas, (242, 208, 152), (int(sw_x), int(sw_y)), (int(sw_x + sw_w), int(sw_y)), 1)
-
         elif btype == "mountain" and self.weather_enabled:
-            # Crisp gentle snowfall across alpine peaks
             for fx, fy, fs, _ in self.snow_flakes:
                 pygame.draw.circle(self.canvas, (240, 248, 255), (int(fx), int(fy)), max(1, int(fs)))
-
         elif btype == "town":
-            # Distant drifting blimp / airship high above the city
             bx, by = int(self.bg_blimp_x), 118
             pygame.draw.ellipse(self.canvas, (108, 122, 138), (bx - 28, by - 9, 56, 18))
+            pygame.draw.ellipse(self.canvas, OUTLINE, (bx - 28, by - 9, 56, 18), 1)
             pygame.draw.rect(self.canvas, (64, 74, 86), (bx - 8, by + 9, 16, 4))
             pygame.draw.circle(self.canvas, ORANGE if int(self.wave_phase * 2) % 2 == 0 else RED, (bx - 26, by), 2)
 
@@ -3762,154 +4073,114 @@ class Game:
         if gate_x < -140 or gate_x > WIDTH + 140:
             return
         ground_y = int(self.terrain_y_at(self.world_width - 150))
-        beam = pygame.Surface((78, ground_y), pygame.SRCALPHA)
-        beam.fill((74, 206, 124, 46))
-        self.canvas.blit(beam, (gate_x - 39, 0))
+        self.canvas.blit(self._extract_beam, (gate_x - 39, 0), area=pygame.Rect(0, 0, 78, ground_y))
         pygame.draw.line(self.canvas, GREEN, (gate_x, 0), (gate_x, ground_y), 3)
         pygame.draw.rect(self.canvas, GREEN_DARK, (gate_x - 60, ground_y - 6, 120, 14), border_radius=2)
         pygame.draw.rect(self.canvas, GREEN, (gate_x - 54, ground_y - 8, 108, 8), border_radius=2)
-        self.draw_text("EXTRACT", self.med, GREEN, (gate_x, 96))
+        self.draw_text("EXTRACT", self.med, GREEN, (gate_x, 96), shadow=True)
 
     def draw_night_searchlights(self):
         if not self.current_theme.get("night"):
             return
+        self._searchlight_surf.fill((0, 0, 0, 0))
         for bx in (260, 740, 1120):
             ang = -math.pi / 2 + math.sin(self.searchlight_ang + bx * 0.01) * 0.55
-            beam = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
             tip_x = bx + math.cos(ang) * 520
             tip_y = HEIGHT - 140 + math.sin(ang) * 520
             perp_x = -math.sin(ang) * 48
             perp_y = math.cos(ang) * 48
             pygame.draw.polygon(
-                beam, (255, 244, 198, 22),
+                self._searchlight_surf, (255, 244, 198, 22),
                 [(bx - 8, HEIGHT - 140), (bx + 8, HEIGHT - 140),
                  (int(tip_x + perp_x), int(tip_y + perp_y)), (int(tip_x - perp_x), int(tip_y - perp_y))]
             )
-            self.canvas.blit(beam, (0, 0))
+        self.canvas.blit(self._searchlight_surf, (0, 0))
 
     def draw_world(self):
         self.canvas.blit(self.background, (0, 0))
-
-        # Stars at night
-        if self.current_theme.get("night"):
-            for sx, sy, sr in self.stars:
-                pygame.draw.circle(self.canvas, (235, 240, 255), (sx, sy), sr)
 
         is_high = self.graphics_mode in ("HIGH", "HDR")
         is_hdr = self.graphics_mode == "HDR"
         is_night = self.current_theme.get("night", False)
         btype = self.current_theme.get("biome_type", "town")
 
-        # Razor-sharp cinematic Sun / Moon disc (zero blurry bloom blobs)
+        if is_night:
+            for sx, sy, sr in self.stars:
+                pygame.draw.circle(self.canvas, (238, 242, 255), (sx, sy), sr)
+
+        use_aa = AA_LEVELS[self.aa_idx] >= 2
+        # Soft anti-aliased glowing sun / crescent moon
         if is_high:
             sun_x = int(WIDTH * 0.78 - (self.camera_x * 0.015) % 90)
-            sun_y = 126
-            if is_night:
-                # Crisp crescent moon
-                pygame.draw.circle(self.canvas, (226, 236, 250), (sun_x, sun_y), 30)
-                pygame.draw.circle(self.canvas, self.current_theme["sky_top"], (sun_x + 11, sun_y - 6), 26)
-            else:
-                outer_col = (255, 198, 118) if btype == "desert" else (255, 232, 178)
-                core_col = (255, 248, 224)
-                pygame.draw.circle(self.canvas, outer_col, (sun_x, sun_y), 46, 2)
-                pygame.draw.circle(self.canvas, outer_col, (sun_x, sun_y), 37)
-                pygame.draw.circle(self.canvas, core_col, (sun_x, sun_y), 30)
+            sun_y = 122
+            sun_spr = self.get_sun_sprite(btype, is_night, self.current_theme["sky_top"])
+            self.canvas.blit(sun_spr, sun_spr.get_rect(center=(sun_x, sun_y)))
 
-        # Clouds (multi-puff 3D shaded in HIGH & HDR)
+        # Supersampled volumetric 2.5D clouds (zero jagged edges)
         cloud_col = self.current_theme["cloud"]
-        cloud_shadow = darken(cloud_col, 0.80)
         for cx, cy, cw, _ in self.clouds:
-            icx, icy, icw = int(cx), int(cy), int(cw)
-            ch = int(icw * 0.24)
-            if is_high:
-                # Shaded underside puff
-                pygame.draw.ellipse(self.canvas, cloud_shadow, (icx + 4, icy + 6, icw, ch))
-                # Main + raised 3D crown puffs
-                pygame.draw.ellipse(self.canvas, cloud_col, (icx, icy, icw, ch))
-                pygame.draw.ellipse(self.canvas, lighten(cloud_col, 1.08), (icx + icw // 6, icy - ch // 3, int(icw * 0.56), int(ch * 0.9)))
-                pygame.draw.ellipse(self.canvas, lighten(cloud_col, 1.04), (icx + int(icw * 0.45), icy - ch // 5, int(icw * 0.40), int(ch * 0.72)))
-            else:
-                pygame.draw.ellipse(self.canvas, cloud_col, (icx, icy, icw, ch))
+            cspr = self.get_cloud_sprite(cw, cloud_col)
+            self.canvas.blit(cspr, (int(cx), int(cy) - cspr.get_height() // 3))
 
         self.draw_ridge(self.far_ridge, self.current_theme["far_ridge"], 0.14)
         if is_high:
-            mist = pygame.Surface((WIDTH, 130), pygame.SRCALPHA)
-            sb = self.current_theme["sky_bottom"]
-            for my in range(130):
-                ma = int(95 * (1.0 - my / 130.0))
-                pygame.draw.line(mist, (sb[0], sb[1], sb[2], ma), (0, my), (WIDTH, my))
-            self.canvas.blit(mist, (0, HEIGHT - 335))
+            self.canvas.blit(self.get_mist(self.current_theme["sky_bottom"]), (0, HEIGHT - 335))
         self.draw_bg_skyline()
         self.draw_ridge(self.mid_ridge, self.current_theme["mid_ridge"], 0.32)
         self.draw_live_biome_bg()
         self.draw_night_searchlights()
 
-        # Draw city buildings behind terrain rim for natural grounding
         for b in self.buildings:
             b.draw(self.canvas, self.camera_x)
 
-        # Colored 2.5D layered terrain (soil strata + grass/ground top lip)
-        body_pts = [(int(x - self.camera_x), y) for x, y in self.terrain]
-        body_pts.extend([(WIDTH + 20, HEIGHT), (-20, HEIGHT)])
-        pygame.draw.polygon(self.canvas, self.current_theme["ground_body"], body_pts)
+        # Culled terrain segment for fast polygon drawing
+        start_i = max(0, int(self.camera_x // 20) - 2)
+        end_i = min(len(self.terrain), int((self.camera_x + WIDTH) // 20) + 4)
+        vis_terrain = self.terrain[start_i:end_i]
+        if len(vis_terrain) >= 2:
+            body_pts = [(int(x - self.camera_x), y) for x, y in vis_terrain]
+            body_pts.extend([(body_pts[-1][0] + 20, HEIGHT), (body_pts[0][0] - 20, HEIGHT)])
+            aa_polygon(self.canvas, self.current_theme["ground_body"], body_pts, aa=use_aa)
 
-        if is_high:
-            strata_pts = [(int(x - self.camera_x), y + 14) for x, y in self.terrain]
-            strata_pts.extend([(int(x - self.camera_x), y + 36) for x, y in reversed(self.terrain)])
-            pygame.draw.polygon(self.canvas, darken(self.current_theme["ground_body"], 1.32), strata_pts)
+            if is_high:
+                strata_pts = [(int(x - self.camera_x), y + 14) for x, y in vis_terrain]
+                strata_pts.extend([(int(x - self.camera_x), y + 38) for x, y in reversed(vis_terrain)])
+                aa_polygon(self.canvas, darken(self.current_theme["ground_body"], 1.34), strata_pts, aa=use_aa)
 
-        top_pts = [(int(x - self.camera_x), y) for x, y in self.terrain]
-        top_pts.extend([(int(x - self.camera_x), y + 14) for x, y in reversed(self.terrain)])
-        pygame.draw.polygon(self.canvas, self.current_theme["ground_top"], top_pts)
-        if is_high and len(self.terrain) >= 2:
-            rim_pts = [(int(x - self.camera_x), y) for x, y in self.terrain]
-            pygame.draw.lines(self.canvas, lighten(self.current_theme["ground_top"], 1.38), False, rim_pts, 2)
+            top_pts = [(int(x - self.camera_x), y) for x, y in vis_terrain]
+            top_pts.extend([(int(x - self.camera_x), y + 14) for x, y in reversed(vis_terrain)])
+            aa_polygon(self.canvas, self.current_theme["ground_top"], top_pts, aa=use_aa)
+            rim_pts = [(int(x - self.camera_x), y) for x, y in vis_terrain]
+            aa_lines(self.canvas, lighten(self.current_theme["ground_top"], 1.38), rim_pts, width=2, aa=use_aa)
 
         if is_high and btype == "sea":
-            # Sparkling sun reflection glints across the ocean
             glint_x = int(WIDTH * 0.78 - (self.camera_x * 0.02) % 80)
             for row in range(6):
                 gy = HEIGHT - 122 + row * 18
                 gw = 46 + row * 24 + int(math.sin(self.wave_phase * 2.5 + row) * 14)
                 pygame.draw.line(self.canvas, (224, 244, 255), (glint_x - gw // 2, gy), (glint_x + gw // 2, gy), 2)
 
-        # Rail track lines along ground in Pilot mode
-        if self.trains:
-            rail_pts = [(int(x - self.camera_x), y + 2) for x, y in self.terrain if 560 <= x <= self.world_width - 480]
+        if self.trains and len(vis_terrain) >= 2:
+            rail_pts = [(int(x - self.camera_x), y + 2) for x, y in vis_terrain if 560 <= x <= self.world_width - 480]
             if len(rail_pts) >= 2:
                 pygame.draw.lines(self.canvas, STEEL_LIGHT, False, rail_pts, 3)
 
-        btype = self.current_theme.get("biome_type", "town")
-        if btype == "sea":
-            # Animated ocean foam wave crests
+        if btype == "sea" and len(vis_terrain) >= 2:
             foam_pts = [
                 (int(x - self.camera_x), int(y + math.sin(x * 0.03 + self.wave_phase * 2.2) * 4))
-                for x, y in self.terrain
+                for x, y in vis_terrain
             ]
-            if len(foam_pts) >= 2:
-                pygame.draw.lines(self.canvas, (220, 244, 255), False, foam_pts, 4)
+            pygame.draw.lines(self.canvas, (226, 248, 255), False, foam_pts, 4)
         else:
             tcol = self.current_theme["tree_color"]
             thi = self.current_theme["tree_hi"]
+            base_tree = self.get_tree_sprite(btype, tcol, thi)
+            tw, th = base_tree.get_size()
             for x, y, h in self.trees:
                 sx = int(x - self.camera_x)
-                if -40 <= sx <= WIDTH + 40:
-                    if btype == "desert":
-                        # Saguaro cactus silhouette
-                        ch = max(18, int(h * 0.68))
-                        pygame.draw.rect(self.canvas, tcol, (sx - 3, y - ch, 6, ch + 2), border_radius=2)
-                        pygame.draw.rect(self.canvas, thi, (sx - 3, y - ch, 3, ch), border_radius=2)
-                        pygame.draw.rect(self.canvas, tcol, (sx - 10, y - ch + 8, 7, 5), border_radius=2)
-                        pygame.draw.rect(self.canvas, tcol, (sx - 10, y - ch + 2, 4, 10), border_radius=2)
-                        pygame.draw.rect(self.canvas, tcol, (sx + 3, y - ch + 12, 7, 5), border_radius=2)
-                        pygame.draw.rect(self.canvas, tcol, (sx + 6, y - ch + 5, 4, 10), border_radius=2)
-                    else:
-                        # Two-tone pine tree (snow-tipped in mountain biome)
-                        pygame.draw.rect(self.canvas, (76, 54, 38), (sx - 2, y - 6, 4, 9))
-                        pygame.draw.polygon(self.canvas, tcol, [(sx, y - h), (sx + 15, y - 4), (sx - 15, y - 4)])
-                        pygame.draw.polygon(self.canvas, thi, [(sx, y - h), (sx + 2, y - 4), (sx - 15, y - 4)])
+                if -44 <= sx <= WIDTH + 44:
+                    self.canvas.blit(base_tree, (sx - tw // 2, y - th + 6))
 
-        # Ground targets
         for fd in self.fuel_depots:
             fd.draw(self.canvas, self.camera_x)
         for rd in self.radars:
@@ -3935,7 +4206,6 @@ class Game:
         if self.state in ("PLAY_PILOT", "LEVEL_COMPLETE", "CAMPAIGN_WIN"):
             self.draw_extraction_zone()
 
-        # Projected ground shadows under aircraft for 2.5D depth
         if isinstance(self.player, Plane):
             self.player.draw_shadow(self.canvas, self.camera_x, self.terrain_y_at(self.player.x))
         for ally in self.allies:
@@ -3944,7 +4214,6 @@ class Game:
             if isinstance(enemy, Plane):
                 enemy.draw_shadow(self.canvas, self.camera_x, self.terrain_y_at(enemy.x))
 
-        # Missile lock-on diamond
         if self.state in ("PLAY_PILOT", "PLAY_STRIKE") and self.player and self.player.missiles > 0:
             lock = self.find_missile_target()
             if lock:
@@ -3953,7 +4222,7 @@ class Game:
                 if 0 <= lx <= WIDTH:
                     d = 28
                     pygame.draw.polygon(self.canvas, CYAN, [(lx, ly - d), (lx + d, ly), (lx, ly + d), (lx - d, ly)], 2)
-                    self.canvas.blit(self.small.render("LOCK", True, CYAN), (lx - 18, ly - d - 18))
+                    self.draw_text("LOCK", self.small, CYAN, (lx, ly - d - 10), shadow=True)
 
         if self.player:
             self.player.draw(self.canvas, self.camera_x)
@@ -3966,98 +4235,115 @@ class Game:
         for bullet in self.bullets:
             bullet.draw(self.canvas, self.camera_x)
         for particle in self.particles:
+            if is_high and particle.kind == "fire" and particle.life > particle.max_life * 0.55:
+                px = int(particle.x - self.camera_x)
+                py = int(particle.y)
+                if -60 <= px <= WIDTH + 60:
+                    self.canvas.blit(self._glow_fire, (px - 28, py - 28), special_flags=pygame.BLEND_RGB_ADD)
             particle.draw(self.canvas, self.camera_x)
 
-        # Sharp cinematic film-grade finish (HDR): rich contrast, crisp tracers, clean vignette & subtle widescreen bars
         if is_hdr:
-            # Crisp teal/amber cinema tint wash (very light multiply-style tone depth)
-            grade = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
             if is_night:
-                grade.fill((12, 26, 48, 22))
+                grade = self.get_grade("night", (12, 26, 48, 20))
             elif btype == "desert":
-                grade.fill((46, 22, 6, 18))
+                grade = self.get_grade("desert", (46, 22, 6, 16))
             elif btype == "sea":
-                grade.fill((8, 28, 44, 16))
+                grade = self.get_grade("sea", (8, 28, 44, 14))
             else:
-                grade.fill((10, 22, 36, 16))
+                grade = self.get_grade("day", (10, 22, 36, 14))
             self.canvas.blit(grade, (0, 0))
-
-            # Sharp white-hot core on fast projectiles (no blurry halo)
             for bullet in self.bullets:
                 bx, by = int(bullet.x - self.camera_x), int(bullet.y)
                 if -30 <= bx <= WIDTH + 30 and bullet.kind == "shell":
                     px, py = int(bullet.prev_x - self.camera_x), int(bullet.prev_y)
                     pygame.draw.line(self.canvas, WHITE, (px, py), (bx, by), 1)
-
-            # Subtle clean film vignette
             self.canvas.blit(self.vignette_surf, (0, 0))
-            # Crisp cinema letterbox edge bars
-            pygame.draw.rect(self.canvas, (8, 10, 14), (0, 0, WIDTH, 14))
-            pygame.draw.rect(self.canvas, (8, 10, 14), (0, HEIGHT - 14, WIDTH, 14))
+            pygame.draw.rect(self.canvas, (8, 10, 14), (0, 0, WIDTH, 12))
+            pygame.draw.rect(self.canvas, (8, 10, 14), (0, HEIGHT - 12, WIDTH, 12))
 
-        # Rain overlay for stormy levels
         if self.weather_enabled and self.current_theme.get("rain"):
             for rx, ry, rlen in self.rain_drops:
-                pygame.draw.line(self.canvas, (186, 206, 224), (int(rx), int(ry)), (int(rx - 4), int(ry + rlen)), 1)
+                pygame.draw.line(self.canvas, (186, 208, 228), (int(rx), int(ry)), (int(rx - 4), int(ry + rlen)), 1)
 
-        # HUD left panel
-        hud_h = 132 if self.state in ("PLAY_PILOT", "PLAY_STRIKE") else 116
-        hud = pygame.Surface((336, hud_h), pygame.SRCALPHA)
-        hud.fill(PANEL_BG)
-        self.canvas.blit(hud, (14, 12))
-        self.canvas.blit(self.small.render(f"SCORE {self.score:06d}    $ {self.credits}", True, WHITE), (26, 20))
+        # ---- Crisp Tactical HUD ----
+        hud_h = 134 if self.state in ("PLAY_PILOT", "PLAY_STRIKE") else 116
+        self.canvas.blit(self.get_panel(348, hud_h), (14, 12))
+        pygame.draw.rect(self.canvas, PANEL_BORDER, (14, 12, 348, hud_h), 1, border_radius=6)
+        self.canvas.blit(self.render_text_cached(f"SCORE {self.score:06d}    $ {self.credits}", self.small, WHITE), (26, 20))
         if self.state == "PLAY_PILOT":
             spec = LEVEL_SPECS[min(self.level - 1, len(LEVEL_SPECS) - 1)]
-            self.canvas.blit(self.small.render(f"LVL {self.level}/{len(LEVEL_SPECS)} {spec['name']}  ({spec['biome']})", True, CYAN), (26, 40))
+            self.canvas.blit(self.render_text_cached(f"LVL {self.level}/{len(LEVEL_SPECS)} {spec['name']}  ({spec['biome']})", self.small, CYAN), (26, 40))
             if self.player:
-                pygame.draw.rect(self.canvas, (56, 62, 70), (26, 63, 220, 14), border_radius=3)
+                pygame.draw.rect(self.canvas, (48, 56, 66), (26, 63, 220, 14), border_radius=3)
                 hp_ratio = clamp(self.player.hp / max(1, self.player.max_hp), 0, 1)
                 hp_color = GREEN if hp_ratio > 0.5 else (ORANGE if hp_ratio > 0.25 else RED)
                 pygame.draw.rect(self.canvas, hp_color, (26, 63, int(220 * hp_ratio), 14), border_radius=3)
-                self.canvas.blit(self.small.render("HULL", True, WHITE), (254, 61))
+                pygame.draw.rect(self.canvas, OUTLINE, (26, 63, 220, 14), 1, border_radius=3)
+                self.canvas.blit(self.render_text_cached("HULL", self.small, WHITE), (254, 61))
                 k_b = pygame.key.name(self.keybinds["bomb"]).upper()
                 k_m = pygame.key.name(self.keybinds["missile"]).upper()
                 k_c = pygame.key.name(self.keybinds["flares"]).upper()
                 k_v = pygame.key.name(self.keybinds["repair"]).upper()
                 w_text = f"[{k_b}]BMB:{self.player.bombs} [{k_m}]MSL:{self.player.missiles} [{k_c}]FLR:{self.player.flares} [{k_v}]REP:{self.player.repair_kits}"
-                self.canvas.blit(self.small.render(w_text, True, YELLOW), (26, 88))
+                self.canvas.blit(self.render_text_cached(w_text, self.small, YELLOW), (26, 88))
+                # Boost bar (moved here from update() bug)
+                pygame.draw.rect(self.canvas, (48, 56, 66), (26, 114, 180, 9), border_radius=3)
+                pygame.draw.rect(self.canvas, ORANGE if self.player.boosting else CYAN, (26, 114, int(180 * self.player.boost_fuel / 100.0), 9), border_radius=3)
+                pygame.draw.rect(self.canvas, OUTLINE, (26, 114, 180, 9), 1, border_radius=3)
+                self.canvas.blit(self.render_text_cached("BOOST", self.small, CYAN), (214, 109))
         elif self.state == "PLAY_STRIKE":
-            self.canvas.blit(self.small.render(f"DOGFIGHT WAVE {self.wave}  AIR:{self.strike_air_kills} GND:{self.strike_ground_kills}", True, CYAN), (26, 40))
+            self.canvas.blit(self.render_text_cached(f"DOGFIGHT WAVE {self.wave}  AIR:{self.strike_air_kills} GND:{self.strike_ground_kills}", self.small, CYAN), (26, 40))
             if self.player:
-                pygame.draw.rect(self.canvas, (56, 62, 70), (26, 63, 220, 14), border_radius=3)
+                pygame.draw.rect(self.canvas, (48, 56, 66), (26, 63, 220, 14), border_radius=3)
                 hp_ratio = clamp(self.player.hp / max(1, self.player.max_hp), 0, 1)
                 hp_color = GREEN if hp_ratio > 0.5 else (ORANGE if hp_ratio > 0.25 else RED)
                 pygame.draw.rect(self.canvas, hp_color, (26, 63, int(220 * hp_ratio), 14), border_radius=3)
-                self.canvas.blit(self.small.render("HULL", True, WHITE), (254, 61))
+                pygame.draw.rect(self.canvas, OUTLINE, (26, 63, 220, 14), 1, border_radius=3)
+                self.canvas.blit(self.render_text_cached("HULL", self.small, WHITE), (254, 61))
                 k_b = pygame.key.name(self.keybinds["bomb"]).upper()
                 k_m = pygame.key.name(self.keybinds["missile"]).upper()
                 k_c = pygame.key.name(self.keybinds["flares"]).upper()
                 k_v = pygame.key.name(self.keybinds["repair"]).upper()
                 w_text = f"[{k_b}]BMB:{self.player.bombs} [{k_m}]MSL:{self.player.missiles} [{k_c}]FLR:{self.player.flares} [{k_v}]REP:{self.player.repair_kits}"
-                self.canvas.blit(self.small.render(w_text, True, YELLOW), (26, 88))
+                self.canvas.blit(self.render_text_cached(w_text, self.small, YELLOW), (26, 88))
+                pygame.draw.rect(self.canvas, (48, 56, 66), (26, 114, 180, 9), border_radius=3)
+                pygame.draw.rect(self.canvas, ORANGE if self.player.boosting else CYAN, (26, 114, int(180 * self.player.boost_fuel / 100.0), 9), border_radius=3)
+                pygame.draw.rect(self.canvas, OUTLINE, (26, 114, 180, 9), 1, border_radius=3)
+                self.canvas.blit(self.render_text_cached("BOOST", self.small, CYAN), (214, 109))
         else:
-            self.canvas.blit(self.small.render(f"WAVE {self.wave}   ENEMY: {len(self.enemies)}   ALLY: {len(self.allies)}", True, OFF_WHITE), (26, 40))
+            self.canvas.blit(self.render_text_cached(f"WAVE {self.wave}   ENEMY: {len(self.enemies)}   ALLY: {len(self.allies)}", self.small, OFF_WHITE), (26, 40))
             if self.player:
-                pygame.draw.rect(self.canvas, (56, 62, 70), (26, 63, 220, 14), border_radius=3)
+                pygame.draw.rect(self.canvas, (48, 56, 66), (26, 63, 220, 14), border_radius=3)
                 hp_ratio = clamp(self.player.hp / max(1, self.player.max_hp), 0, 1)
                 hp_color = GREEN if hp_ratio > 0.5 else (ORANGE if hp_ratio > 0.25 else RED)
                 pygame.draw.rect(self.canvas, hp_color, (26, 63, int(220 * hp_ratio), 14), border_radius=3)
+                pygame.draw.rect(self.canvas, OUTLINE, (26, 63, 220, 14), 1, border_radius=3)
                 aa_lbl = AA_BIOMES[self.selected_aa_biome_idx]["hud_label"]
-                self.canvas.blit(self.small.render(aa_lbl, True, WHITE), (254, 61))
+                self.canvas.blit(self.render_text_cached(aa_lbl, self.small, WHITE), (254, 61))
                 sup = "[F] CALL AIR SUPPORT: READY" if self.support_cooldown <= 0 else f"[F] AIR SUPPORT: {self.support_cooldown // 60 + 1}s"
-                self.canvas.blit(self.small.render(sup + "   [A/D] DRIVE", True, GREEN if self.support_cooldown <= 0 else MUTED), (26, 88))
+                self.canvas.blit(self.render_text_cached(sup + "   [A/D] DRIVE", self.small, GREEN if self.support_cooldown <= 0 else MUTED), (26, 88))
 
-        # Top-right extraction progress bar
+        # Boss Health Bar (fixed: now renders on top of world!)
+        bosses = [e for e in self.enemies if isinstance(e, Plane) and e.enemy_type == "boss"]
+        if bosses:
+            boss = bosses[0]
+            bw, bh = 420, 18
+            bx = (WIDTH - bw) // 2
+            by = 20
+            pygame.draw.rect(self.canvas, INK, (bx - 4, by - 4, bw + 8, bh + 8), border_radius=6)
+            pygame.draw.rect(self.canvas, (52, 22, 26), (bx, by, bw, bh), border_radius=4)
+            pygame.draw.rect(self.canvas, RED, (bx, by, int(bw * clamp(boss.hp / max(1, boss.max_hp), 0, 1)), bh), border_radius=4)
+            self.draw_text(f"BOSS DREADNOUGHT  {max(0, int(boss.hp))}/{boss.max_hp}", self.small, YELLOW, (WIDTH // 2, by + bh + 14), shadow=True)
+
         if self.state == "PLAY_PILOT" and self.player:
             bar_w = 310
             bar_x = WIDTH - bar_w - 22
-            prog_panel = pygame.Surface((bar_w + 16, 46), pygame.SRCALPHA)
-            prog_panel.fill(PANEL_BG)
-            self.canvas.blit(prog_panel, (bar_x - 8, 12))
+            self.canvas.blit(self.get_panel(bar_w + 16, 46), (bar_x - 8, 12))
+            pygame.draw.rect(self.canvas, PANEL_BORDER, (bar_x - 8, 12, bar_w + 16, 46), 1, border_radius=6)
             prog = clamp(self.player.x / max(1, self.world_width - 150), 0.0, 1.0)
             rem_m = max(0, int((self.world_width - 150 - self.player.x) / 100))
-            self.canvas.blit(self.small.render(f"TO EXTRACT: {rem_m}m  ({int(prog * 100)}%)", True, OFF_WHITE), (bar_x, 18))
-            pygame.draw.rect(self.canvas, (60, 66, 76), (bar_x, 38, bar_w, 10), border_radius=4)
+            self.canvas.blit(self.render_text_cached(f"TO EXTRACT: {rem_m}m  ({int(prog * 100)}%)", self.small, OFF_WHITE), (bar_x, 18))
+            pygame.draw.rect(self.canvas, (52, 60, 72), (bar_x, 38, bar_w, 10), border_radius=4)
             pygame.draw.rect(self.canvas, GREEN, (bar_x, 38, int(bar_w * prog), 10), border_radius=4)
             pygame.draw.circle(self.canvas, WHITE, (int(bar_x + bar_w * prog), 43), 6)
 
@@ -4076,16 +4362,27 @@ class Game:
             pygame.draw.line(self.canvas, RED, (mx + 6, my), (mx + 20, my), 2)
             pygame.draw.line(self.canvas, RED, (mx, my - 20), (mx, my - 6), 2)
             pygame.draw.line(self.canvas, RED, (mx, my + 6), (mx, my + 20), 2)
-            pygame.draw.circle(self.canvas, RED, (mx, my), 2)
+            pygame.draw.circle(self.canvas, WHITE, (mx, my), 2)
+
+        if self.show_fps:
+            fps_val = int(self.clock.get_fps())
+            rw, rh = self.screen.get_size()
+            fps_txt = f"{self.graphics_mode} | AA:{AA_LABELS[AA_LEVELS[self.aa_idx]]} | {rw}x{rh} | FPS {fps_val}"
+            self.canvas.blit(self.get_panel(326, 26), (WIDTH - 340, HEIGHT - 36))
+            self.canvas.blit(self.render_text_cached(fps_txt, self.small, YELLOW), (WIDTH - 330, HEIGHT - 31))
+
+    # -----------------------------------------------------------------------
+    # Menus & Screens
+    # -----------------------------------------------------------------------
 
     def draw_level_select(self):
         self.clickable_rects.clear()
-        self.canvas.blit(self.make_gradient((30, 44, 62), (68, 92, 118)), (0, 0))
+        self.canvas.blit(self.get_gradient((26, 40, 58), (64, 88, 114)), (0, 0))
         max_page = (len(LEVEL_SPECS) - 1) // LEVELS_PER_PAGE
         start_idx = self.level_page * LEVELS_PER_PAGE
         page_specs = LEVEL_SPECS[start_idx : start_idx + LEVELS_PER_PAGE]
 
-        self.draw_text("SECTOR NAVIGATION MAP", self.big, WHITE, (WIDTH // 2, 68))
+        self.draw_text("SECTOR NAVIGATION MAP", self.big, WHITE, (WIDTH // 2, 68), shadow=True)
         self.draw_text(
             f"50 PROCEDURAL SECTORS  —  PAGE {self.level_page + 1} / {max_page + 1}  (SECTORS {start_idx + 1}-{min(len(LEVEL_SPECS), start_idx + LEVELS_PER_PAGE)})",
             self.med, CYAN, (WIDTH // 2, 116)
@@ -4107,22 +4404,18 @@ class Game:
             is_sel = global_i == self.selected_level_idx
             cleared = (global_i + 1) in self.cleared_levels
 
-            panel = pygame.Surface((card_w, card_h), pygame.SRCALPHA)
-            panel.fill((16, 22, 30, 232) if is_sel else (22, 30, 40, 200))
-            self.canvas.blit(panel, (cx, card_y))
+            self.canvas.blit(self.get_panel(card_w, card_h, (16, 22, 30, 232) if is_sel else (22, 30, 40, 206)), (cx, card_y))
             border_col = YELLOW if is_sel else (GREEN if cleared else (86, 108, 134))
             pygame.draw.rect(self.canvas, border_col, rect, 3 if is_sel else 2, border_radius=10)
 
-            prev = pygame.Surface((card_w - 20, 64))
-            for py in range(64):
-                t = py / 64
-                c = tuple(int(spec["sky_top"][k] + (spec["sky_bottom"][k] - spec["sky_top"][k]) * t) for k in range(3))
-                pygame.draw.line(prev, c, (0, py), (card_w - 20, py))
-            pygame.draw.rect(prev, spec["ground_top"], (0, 50, card_w - 20, 14))
-            pygame.draw.rect(prev, spec["mid_ridge"], (16, 26, 22, 26))
-            pygame.draw.rect(prev, spec["mid_ridge"], (52, 18, 28, 34))
-            pygame.draw.rect(prev, RED, (124, 38, 18, 14))
-            self.canvas.blit(prev, (cx + 10, card_y + 12))
+            px, py, pw, ph = cx + 10, card_y + 12, card_w - 20, 64
+            pygame.draw.rect(self.canvas, spec["sky_top"], (px, py, pw, ph // 2))
+            pygame.draw.rect(self.canvas, spec["sky_bottom"], (px, py + ph // 2, pw, ph // 2))
+            pygame.draw.rect(self.canvas, spec["ground_top"], (px, py + 50, pw, 14))
+            pygame.draw.rect(self.canvas, spec["mid_ridge"], (px + 16, py + 26, 22, 26))
+            pygame.draw.rect(self.canvas, spec["mid_ridge"], (px + 52, py + 18, 28, 34))
+            pygame.draw.rect(self.canvas, RED, (px + 124, py + 38, 18, 14))
+            pygame.draw.rect(self.canvas, OUTLINE, (px, py, pw, ph), 1)
 
             self.draw_text(f"{global_i + 1}. {spec['name']}", self.small, WHITE, (cx + card_w // 2, card_y + 98))
             self.draw_text(spec["biome"], self.small, CYAN, (cx + card_w // 2, card_y + 122))
@@ -4135,7 +4428,6 @@ class Game:
             st_col = GREEN if cleared else (YELLOW if is_sel else OFF_WHITE)
             self.draw_text(status, self.med, st_col, (cx + card_w // 2, card_y + 252))
 
-        # Pagination buttons
         prev_rect = pygame.Rect(start_x, 510, 150, 42)
         next_rect = pygame.Rect(start_x + total_w - 150, 510, 150, 42)
         self.clickable_rects.append((prev_rect, "page:prev"))
@@ -4148,19 +4440,13 @@ class Game:
         self.draw_text("NEXT PAGE >", self.small, WHITE if self.level_page < max_page else MUTED, next_rect.center)
 
         sel = LEVEL_SPECS[self.selected_level_idx]
-        self.draw_text(
-            f"SECTOR {self.selected_level_idx + 1}/{TOTAL_LEVELS} — {sel['name']}  ({sel['length'] // 100}m)",
-            self.font, WHITE, (WIDTH // 2, 531)
-        )
-        self.draw_text(
-            "1-5 / ARROWS / UP-DOWN PAGE / CLICK    ENTER - LAUNCH    H - HANGAR    ESC - BACK",
-            self.small, OFF_WHITE, (WIDTH // 2, 628)
-        )
+        self.draw_text(f"SECTOR {self.selected_level_idx + 1}/{TOTAL_LEVELS} — {sel['name']}  ({sel['length'] // 100}m)", self.font, WHITE, (WIDTH // 2, 531))
+        self.draw_text("1-5 / ARROWS / UP-DOWN PAGE / CLICK    ENTER - LAUNCH    H - HANGAR    ESC - BACK", self.small, OFF_WHITE, (WIDTH // 2, 628))
 
     def draw_aa_biome_select(self):
         self.clickable_rects.clear()
-        self.canvas.blit(self.make_gradient((28, 42, 60), (66, 90, 118)), (0, 0))
-        self.draw_text("AA DEFENSE  —  SELECT BIOME", self.big, WHITE, (WIDTH // 2, 74))
+        self.canvas.blit(self.get_gradient((26, 40, 58), (62, 86, 114)), (0, 0))
+        self.draw_text("AA DEFENSE  —  SELECT BIOME", self.big, WHITE, (WIDTH // 2, 74), shadow=True)
         self.draw_text("EACH BIOME MOUNTS YOUR AA GUN ON A UNIQUE PLATFORM", self.med, CYAN, (WIDTH // 2, 124))
 
         card_w, card_h, gap = 276, 310, 22
@@ -4175,36 +4461,30 @@ class Game:
             is_sel = i == self.selected_aa_biome_idx
             pal = BIOME_PALETTES[spec["palette_idx"]]
 
-            panel = pygame.Surface((card_w, card_h), pygame.SRCALPHA)
-            panel.fill((16, 22, 30, 234) if is_sel else (22, 30, 40, 200))
-            self.canvas.blit(panel, (cx, card_y))
+            self.canvas.blit(self.get_panel(card_w, card_h, (16, 22, 30, 234) if is_sel else (22, 30, 40, 206)), (cx, card_y))
             pygame.draw.rect(self.canvas, YELLOW if is_sel else (86, 110, 136), rect, 3 if is_sel else 2, border_radius=10)
 
-            # Mini biome preview
-            prev = pygame.Surface((card_w - 24, 96))
-            for py in range(96):
-                t = py / 96
-                c = tuple(int(pal["sky_top"][k] + (pal["sky_bottom"][k] - pal["sky_top"][k]) * t) for k in range(3))
-                pygame.draw.line(prev, c, (0, py), (card_w - 24, py))
-            pygame.draw.rect(prev, pal["ground_top"], (0, 74, card_w - 24, 22))
+            px, py, pw, ph = cx + 12, card_y + 14, card_w - 24, 96
+            pygame.draw.rect(self.canvas, pal["sky_top"], (px, py, pw, ph // 2))
+            pygame.draw.rect(self.canvas, pal["sky_bottom"], (px, py + ph // 2, pw, ph // 2))
+            pygame.draw.rect(self.canvas, pal["ground_top"], (px, py + 74, pw, 22))
             if spec["id"] == "snow":
-                pygame.draw.polygon(prev, (214, 226, 236), [(150, 76), (205, 28), (250, 76)])
-                pygame.draw.circle(prev, WHITE, (205, 28), 8)
+                pygame.draw.polygon(self.canvas, (214, 226, 236), [(px + 150, py + 76), (px + 205, py + 28), (px + 250, py + 76)])
+                pygame.draw.circle(self.canvas, WHITE, (px + 205, py + 28), 8)
             elif spec["id"] == "desert":
-                pygame.draw.rect(prev, (52, 66, 82), (76, 56, 98, 18), border_radius=3)
-                pygame.draw.circle(prev, CYAN, (124, 52), 6)
+                pygame.draw.rect(self.canvas, (52, 66, 82), (px + 76, py + 56, 98, 18), border_radius=3)
+                pygame.draw.circle(self.canvas, CYAN, (px + 124, py + 52), 6)
             elif spec["id"] == "sea":
-                pygame.draw.polygon(prev, (64, 80, 96), [(64, 76), (186, 76), (196, 62), (74, 62)])
-                pygame.draw.rect(prev, STEEL_LIGHT, (108, 48, 34, 14))
+                pygame.draw.polygon(self.canvas, (64, 80, 96), [(px + 64, py + 76), (px + 186, py + 76), (px + 196, py + 62), (px + 74, py + 62)])
+                pygame.draw.rect(self.canvas, STEEL_LIGHT, (px + 108, py + 48, 34, 14))
             else:
                 for bx in (20, 62, 168, 206):
-                    pygame.draw.rect(prev, (66, 86, 110), (bx, 28, 30, 48))
-                pygame.draw.rect(prev, OLIVE, (102, 58, 48, 16), border_radius=2)
-            self.canvas.blit(prev, (cx + 12, card_y + 14))
+                    pygame.draw.rect(self.canvas, (66, 86, 110), (px + bx, py + 28, 30, 48))
+                pygame.draw.rect(self.canvas, OLIVE, (px + 102, py + 58, 48, 16), border_radius=2)
+            pygame.draw.rect(self.canvas, OUTLINE, (px, py, pw, ph), 1)
 
             self.draw_text(f"{i + 1}. {spec['name']}", self.med, WHITE, (cx + card_w // 2, card_y + 138))
             self.draw_text(spec["platform"], self.small, CYAN, (cx + card_w // 2, card_y + 168))
-            # Wrap short description nicely into 2 lines if needed
             words = spec["desc"].split()
             mid = len(words) // 2
             self.draw_text(" ".join(words[:mid]), self.small, OFF_WHITE, (cx + card_w // 2, card_y + 206))
@@ -4215,11 +4495,9 @@ class Game:
 
     def draw_shop(self):
         self.clickable_rects.clear()
-        self.canvas.blit(self.make_gradient((146, 174, 202), (222, 232, 240)), (0, 0))
+        self.canvas.blit(self.get_gradient((136, 166, 198), (218, 230, 240)), (0, 0))
         self.draw_text("HANGAR & ARMORY", self.big, INK, (WIDTH // 2, 68))
-        badge = pygame.Surface((230, 38), pygame.SRCALPHA)
-        badge.fill(PANEL_BG)
-        self.canvas.blit(badge, (WIDTH - 260, 44))
+        self.canvas.blit(self.get_panel(230, 38), (WIDTH - 260, 44))
         self.draw_text(f"CREDITS  $ {self.credits}", self.med, YELLOW, (WIDTH - 145, 63))
 
         card_w, card_h, gap_x, gap_y = 368, 152, 24, 16
@@ -4238,18 +4516,12 @@ class Game:
             is_eq = spec["id"] == self.equipped_plane_id
             owned = spec["id"] in self.owned_planes
 
-            panel = pygame.Surface((card_w, card_h), pygame.SRCALPHA)
-            panel.fill((16, 22, 30, 232) if is_sel else (24, 30, 40, 204))
-            self.canvas.blit(panel, (cx, cy))
+            self.canvas.blit(self.get_panel(card_w, card_h, (16, 22, 30, 232) if is_sel else (24, 30, 40, 210)), (cx, cy))
             border_col = GREEN if is_eq else (YELLOW if is_sel else (86, 98, 112))
             pygame.draw.rect(self.canvas, border_col, rect, 3 if is_sel or is_eq else 1, border_radius=8)
 
-            # Left sprite preview pill
-            pill = pygame.Surface((134, 62), pygame.SRCALPHA)
-            pill.fill((226, 234, 244, 240))
-            self.canvas.blit(pill, (cx + 12, cy + 44))
-            spr = self.plane_sprites[spec["id"]]
-            spr_scaled = pygame.transform.smoothscale(spr, (int(spr.get_width() * 1.18), int(spr.get_height() * 1.18)))
+            self.canvas.blit(self.get_panel(134, 62, (226, 234, 244, 244)), (cx + 12, cy + 44))
+            spr_scaled = self.shop_plane_sprites[spec["id"]]
             self.canvas.blit(spr_scaled, spr_scaled.get_rect(center=(cx + 79, cy + 75)))
 
             self.draw_text(f"{i + 1}. {spec['name']}", self.med, WHITE, (cx + card_w // 2, cy + 22))
@@ -4281,9 +4553,7 @@ class Game:
             ux = u_start_x + i * (u_w + gap)
             urect = pygame.Rect(ux, u_y, u_w, u_h)
             self.clickable_rects.append((urect, f"upg:{key}"))
-            panel = pygame.Surface((u_w, u_h), pygame.SRCALPHA)
-            panel.fill(PANEL_BG)
-            self.canvas.blit(panel, (ux, u_y))
+            self.canvas.blit(self.get_panel(u_w, u_h), (ux, u_y))
             pygame.draw.rect(self.canvas, col, urect, 2, border_radius=8)
 
             lvl = self.upgrades[key]
@@ -4299,36 +4569,78 @@ class Game:
 
         if self.shop_feedback_timer > 0 and self.shop_feedback:
             self.draw_text(self.shop_feedback, self.med, INK, (WIDTH // 2, 608))
-        self.draw_text("CLICK OR USE KEYS (1-4 / ENTER / Q-E-R-T)     ESC  -  BACK", self.small, INK, (WIDTH // 2, 668))
+        self.draw_text("CLICK OR USE KEYS (1-6 / ENTER / Q-E-R-T)     ESC  -  BACK", self.small, INK, (WIDTH // 2, 668))
 
     def draw_settings(self):
         self.clickable_rects.clear()
-        self.canvas.blit(self.make_gradient((30, 42, 58), (64, 84, 108)), (0, 0))
-        self.draw_text("SETTINGS", self.big, WHITE, (WIDTH // 2, 82))
+        self.canvas.blit(self.get_gradient((24, 36, 52), (56, 76, 100)), (0, 0))
+        self.draw_text("SETTINGS", self.big, WHITE, (WIDTH // 2, 64), shadow=True)
+
         diff_label = {1: "STANDARD", 2: "VETERAN", 3: "ACE"}[self.difficulty]
         gfx_col = {"NORMAL": OFF_WHITE, "HIGH": CYAN, "HDR": YELLOW}[self.graphics_mode]
+        res_w, res_h = RESOLUTIONS[self.resolution_idx]
+        res_label = f"{res_w} x {res_h}"
+
+        bw, bh = 620, 42
+        bx = (WIDTH - bw) // 2
+        y0 = 104
+        step = 47
+
+        # Dedicated Resolution row with Decrease (-) and Increase (+) buttons
+        res_rect = pygame.Rect(bx, y0, bw, bh)
+        pygame.draw.rect(self.canvas, (16, 24, 34), res_rect, border_radius=8)
+        pygame.draw.rect(self.canvas, CYAN, res_rect, 2, border_radius=8)
+        self.canvas.blit(self.render_text_cached("RESOLUTION ( [ / ] )", self.med, WHITE), (bx + 22, y0 + 11))
+        dec_rect = pygame.Rect(bx + bw - 236, y0 + 5, 40, 32)
+        inc_rect = pygame.Rect(bx + bw - 54, y0 + 5, 40, 32)
+        self.clickable_rects.append((dec_rect, "set:res_dec"))
+        self.clickable_rects.append((inc_rect, "set:res_inc"))
+        pygame.draw.rect(self.canvas, (30, 52, 74), dec_rect, border_radius=6)
+        pygame.draw.rect(self.canvas, CYAN, dec_rect, 1, border_radius=6)
+        self.draw_text("-", self.med, WHITE, dec_rect.center)
+        self.draw_text(res_label, self.med, YELLOW, (bx + bw - 125, y0 + 21))
+        pygame.draw.rect(self.canvas, (30, 52, 74), inc_rect, border_radius=6)
+        pygame.draw.rect(self.canvas, CYAN, inc_rect, 1, border_radius=6)
+        self.draw_text("+", self.med, WHITE, inc_rect.center)
+
+        # Dedicated Anti-Aliasing row: OFF | 2X | 4X | 8X buttons
+        aa_y = y0 + step
+        aa_rect = pygame.Rect(bx, aa_y, bw, bh)
+        pygame.draw.rect(self.canvas, (16, 24, 34), aa_rect, border_radius=8)
+        pygame.draw.rect(self.canvas, YELLOW, aa_rect, 2, border_radius=8)
+        self.canvas.blit(self.render_text_cached("ANTI-ALIASING (A)", self.med, WHITE), (bx + 22, aa_y + 11))
+        btn_w = 54
+        gap = 8
+        aa_start_x = bx + bw - (len(AA_LEVELS) * btn_w + (len(AA_LEVELS) - 1) * gap) - 14
+        for idx, lvl in enumerate(AA_LEVELS):
+            r = pygame.Rect(aa_start_x + idx * (btn_w + gap), aa_y + 5, btn_w, 32)
+            self.clickable_rects.append((r, f"set:aa:{idx}"))
+            active = (idx == self.aa_idx)
+            pygame.draw.rect(self.canvas, (44, 72, 102) if active else (24, 34, 46), r, border_radius=6)
+            pygame.draw.rect(self.canvas, YELLOW if active else (78, 100, 126), r, 2 if active else 1, border_radius=6)
+            self.draw_text(AA_LABELS[lvl], self.small, YELLOW if active else OFF_WHITE, r.center)
+
         rows = [
+            ("set:scale_filter", "SCALE FILTER", self.scale_filter, CYAN if self.scale_filter == "SMOOTH" else OFF_WHITE),
             ("set:graphics", "GRAPHICS QUALITY (G)", "CINEMA HDR" if self.graphics_mode == "HDR" else self.graphics_mode, gfx_col),
-            ("set:fullscreen", "FULLSCREEN", "ON" if self.fullscreen else "OFF", GREEN if self.fullscreen else OFF_WHITE),
-            ("set:difficulty", "DIFFICULTY", diff_label, YELLOW),
+            ("set:fullscreen", "FULLSCREEN (F)", "ON" if self.fullscreen else "OFF", GREEN if self.fullscreen else OFF_WHITE),
+            ("set:difficulty", "DIFFICULTY (+/-)", diff_label, YELLOW),
             ("set:shake", "SCREEN SHAKE", "ON" if self.screen_shake_enabled else "OFF", GREEN if self.screen_shake_enabled else RED),
             ("set:weather", "WEATHER / RAIN", "ON" if self.weather_enabled else "OFF", GREEN if self.weather_enabled else RED),
             ("set:fps", "SHOW FPS COUNTER", "ON" if self.show_fps else "OFF", GREEN if self.show_fps else OFF_WHITE),
             ("set:sfx", "SOUND FX TOGGLE", "ON" if self.sfx_enabled else "OFF", GREEN if self.sfx_enabled else OFF_WHITE),
         ]
-        bw, bh = 540, 48
-        bx = (WIDTH - bw) // 2
         for i, (act, label, val, vcol) in enumerate(rows):
-            by = 132 + i * 56
+            by = y0 + (i + 2) * step
             rect = pygame.Rect(bx, by, bw, bh)
             self.clickable_rects.append((rect, act))
             pygame.draw.rect(self.canvas, (18, 26, 36), rect, border_radius=8)
             pygame.draw.rect(self.canvas, (92, 118, 148), rect, 2, border_radius=8)
-            self.canvas.blit(self.med.render(label, True, WHITE), (bx + 24, by + 13))
-            self.draw_text(val, self.med, vcol, (bx + bw - 92, by + 24))
+            self.canvas.blit(self.render_text_cached(label, self.med, WHITE), (bx + 22, by + 11))
+            self.draw_text(val, self.med, vcol, (bx + bw - 92, by + 21))
 
-        kb_rect = pygame.Rect(bx, 546, 260, 50)
-        bk_rect = pygame.Rect(bx + 280, 546, 260, 50)
+        kb_rect = pygame.Rect(bx, 586, 298, 48)
+        bk_rect = pygame.Rect(bx + 322, 586, 298, 48)
         self.clickable_rects.append((kb_rect, "set:keybinds"))
         self.clickable_rects.append((bk_rect, "set:back"))
         pygame.draw.rect(self.canvas, (26, 52, 74), kb_rect, border_radius=8)
@@ -4337,12 +4649,12 @@ class Game:
         pygame.draw.rect(self.canvas, (34, 42, 52), bk_rect, border_radius=8)
         pygame.draw.rect(self.canvas, OFF_WHITE, bk_rect, 2, border_radius=8)
         self.draw_text("BACK (ESC)", self.med, WHITE, bk_rect.center)
-        self.draw_text("CLICK ANY OPTION TO TOGGLE    ESC  -  BACK", self.small, OFF_WHITE, (WIDTH // 2, 648))
+        self.draw_text("USE - / + OR [ / ] FOR RESOLUTION    CLICK TO TOGGLE    ESC - BACK", self.small, OFF_WHITE, (WIDTH // 2, 660))
 
     def draw_keybinds(self):
         self.clickable_rects.clear()
-        self.canvas.blit(self.make_gradient((24, 34, 48), (54, 72, 94)), (0, 0))
-        self.draw_text("KEY BINDINGS", self.big, WHITE, (WIDTH // 2, 68))
+        self.canvas.blit(self.get_gradient((22, 32, 46), (50, 68, 92)), (0, 0))
+        self.draw_text("KEY BINDINGS", self.big, WHITE, (WIDTH // 2, 68), shadow=True)
         self.draw_text("CLICK AN ACTION THEN PRESS ANY KEY TO REBIND", self.small, CYAN, (WIDTH // 2, 118))
 
         items = [
@@ -4372,7 +4684,7 @@ class Game:
             waiting = self.rebinding_action == key
             pygame.draw.rect(self.canvas, (52, 42, 18) if waiting else (18, 26, 36), rect, border_radius=8)
             pygame.draw.rect(self.canvas, YELLOW if waiting else CYAN, rect, 2, border_radius=8)
-            self.canvas.blit(self.small.render(label, True, WHITE), (x + 20, y + 16))
+            self.canvas.blit(self.render_text_cached(label, self.small, WHITE), (x + 20, y + 16))
             kname = "PRESS KEY..." if waiting else pygame.key.name(self.keybinds[key]).upper()
             self.draw_text(kname, self.med, YELLOW if waiting else GREEN, (x + col_w - 92, y + 24))
 
@@ -4389,10 +4701,8 @@ class Game:
 
     def draw_paused(self):
         self.clickable_rects.clear()
-        shade = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-        shade.fill((6, 10, 14, 175))
-        self.canvas.blit(shade, (0, 0))
-        self.draw_text("PAUSED", self.big, YELLOW, (WIDTH // 2, 220))
+        self.canvas.blit(self._pause_shade, (0, 0))
+        self.draw_text("PAUSED", self.big, YELLOW, (WIDTH // 2, 220), shadow=True)
         btns = [
             ("pause:resume", "RESUME GAME", GREEN),
             ("pause:settings", "SETTINGS & KEYBINDS", CYAN),
@@ -4408,7 +4718,6 @@ class Game:
     def draw_logo(self):
         self.canvas.fill((10, 14, 20))
         t = self.logo_timer
-        # Smooth fade in (0..45), hold (45..130), fade out (130..170)
         if t < 45:
             alpha = int(255 * (t / 45.0))
         elif t > 130:
@@ -4416,24 +4725,20 @@ class Game:
         else:
             alpha = 255
 
-        layer = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        layer = make_alpha_surface(WIDTH, HEIGHT)
         cx, cy = WIDTH // 2, HEIGHT // 2 - 20
-        # Sleek geometric WB emblem crest
         pygame.draw.circle(layer, (34, 48, 66, alpha), (cx, cy - 36), 68)
         pygame.draw.circle(layer, (84, 206, 240, alpha), (cx, cy - 36), 68, 3)
         pygame.draw.circle(layer, (255, 224, 112, alpha), (cx, cy - 36), 58, 1)
-        wb_txt = self.big.render("WB", True, (250, 250, 250))
+        wb_txt = self.big.render("WB", True, WHITE).convert_alpha()
         wb_txt.set_alpha(alpha)
         layer.blit(wb_txt, wb_txt.get_rect(center=(cx, cy - 36)))
-
-        made_txt = self.font.render("MADE BY WB", True, (255, 224, 112))
+        made_txt = self.font.render("MADE BY WB", True, YELLOW).convert_alpha()
         made_txt.set_alpha(alpha)
         layer.blit(made_txt, made_txt.get_rect(center=(cx, cy + 68)))
-
-        sub_txt = self.small.render("SILHOUETTE WAR  •  AIR & AA", True, (150, 174, 198))
+        sub_txt = self.small.render("SILHOUETTE WAR  •  AIR & AA", True, (150, 174, 198)).convert_alpha()
         sub_txt.set_alpha(alpha)
         layer.blit(sub_txt, sub_txt.get_rect(center=(cx, cy + 104)))
-
         self.canvas.blit(layer, (0, 0))
 
     def draw_menu(self):
@@ -4457,10 +4762,8 @@ class Game:
         self.draw_text("F5  -  SAVE GAME     ESC  -  QUIT", self.small, MUTED, (WIDTH // 2, 512))
 
     def draw_overlay_card(self, title: str, title_col, line1: str, line2: str, line3: str):
-        shade = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-        shade.fill((6, 10, 14, 188))
-        self.canvas.blit(shade, (0, 0))
-        self.draw_text(title, self.big, title_col, (WIDTH // 2, HEIGHT // 2 - 68))
+        self.canvas.blit(self._overlay_shade, (0, 0))
+        self.draw_text(title, self.big, title_col, (WIDTH // 2, HEIGHT // 2 - 68), shadow=True)
         self.draw_text(line1, self.font, WHITE, (WIDTH // 2, HEIGHT // 2 - 4))
         self.draw_text(line2, self.med, YELLOW, (WIDTH // 2, HEIGHT // 2 + 36))
         self.draw_text(line3, self.small, OFF_WHITE, (WIDTH // 2, HEIGHT // 2 + 88))
@@ -4523,17 +4826,29 @@ class Game:
             )
 
         if self.toast_timer > 0 and self.toast_msg:
-            tb = pygame.Surface((230, 32), pygame.SRCALPHA)
-            tb.fill((16, 22, 30, 220))
-            self.canvas.blit(tb, (18, HEIGHT - 48))
-            pygame.draw.rect(self.canvas, GREEN, (18, HEIGHT - 48, 230, 32), 2, border_radius=6)
-            self.draw_text(self.toast_msg, self.small, GREEN, (133, HEIGHT - 32))
+            self.canvas.blit(self.get_panel(250, 32, (14, 20, 28, 226)), (18, HEIGHT - 48))
+            pygame.draw.rect(self.canvas, GREEN, (18, HEIGHT - 48, 250, 32), 2, border_radius=6)
+            self.draw_text(self.toast_msg, self.small, GREEN, (143, HEIGHT - 32))
 
         ox = int(random.uniform(-self.shake, self.shake)) if (self.screen_shake_enabled and self.shake > 0.2) else 0
         oy = int((random.uniform(-self.shake, self.shake) if (self.screen_shake_enabled and self.shake > 0.2) else 0) - self.camera_y)
-        scaled = pygame.transform.smoothscale(self.canvas, self.screen.get_size())
-        self.screen.fill(self.current_theme["ground_body"] if self.camera_y > 0 else self.current_theme["sky_top"])
-        self.screen.blit(scaled, (ox, oy))
+
+        present = self._present_rect()
+        sw, sh = self.screen.get_size()
+        bg_fill = self.current_theme["ground_body"] if self.camera_y > 0 else self.current_theme["sky_top"]
+        if sw == WIDTH and sh == HEIGHT and ox == 0 and oy == 0:
+            # 1:1 native blit: zero scaling overhead, maximum razor sharpness
+            self.screen.blit(self.canvas, (0, 0))
+        elif present.w == WIDTH and present.h == HEIGHT:
+            self.screen.fill(bg_fill)
+            self.screen.blit(self.canvas, (present.x + ox, present.y + oy))
+        else:
+            self.screen.fill((10, 14, 20) if (present.x > 0 or present.y > 0) else bg_fill)
+            if self.scale_filter == "SHARP":
+                scaled = pygame.transform.scale(self.canvas, (present.w, present.h))
+            else:
+                scaled = pygame.transform.smoothscale(self.canvas, (present.w, present.h))
+            self.screen.blit(scaled, (present.x + ox, present.y + oy))
         pygame.display.flip()
 
     def run(self):

@@ -1,9 +1,11 @@
 {
-  "credits": 20880,
+  "credits": 30485,
   "owned_planes": [
+    "mustang",
+    "phantom",
     "sparrow"
   ],
-  "equipped_plane_id": "sparrow",
+  "equipped_plane_id": "phantom",
   "upgrades": {
     "armor": 0,
     "cannon": 0,
@@ -17,26 +19,29 @@
     7,
     9
   ],
-  "level": 44,
-  "score": 820,
-  "difficulty": 1,
-  "graphics_mode": "HDR",
+  "level": 1,
+  "score": 620,
+  "difficulty": 3,
+  "graphics_mode": "NORMAL",
+  "resolution_idx": 6,
+  "aa_idx": 3,
+  "scale_filter": "SHARP",
   "screen_shake_enabled": true,
   "weather_enabled": true,
   "show_fps": false,
   "sfx_enabled": true,
   "keybinds": {
-    "thrust": 119,
-    "dive": 115,
-    "pitch_up": 97,
-    "pitch_down": 100,
-    "fire": 32,
-    "bomb": 1073742048,
-    "missile": 99,
-    "boost": 113,
-    "flares": 120,
+    "thrust": 1073741906,
+    "dive": 1073741905,
+    "pitch_up": 1073741904,
+    "pitch_down": 1073741903,
+    "fire": 97,
+    "bomb": 115,
+    "missile": 100,
+    "boost": 102,
+    "flares": 99,
     "repair": 118,
-    "support": 102,
-    "pause": 112
+    "support": 113,
+    "pause": 101
   }
 }
